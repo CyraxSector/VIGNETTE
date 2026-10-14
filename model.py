@@ -90,7 +90,7 @@ class GraphLayer(nn.Module):
         e_rowsum[row_check] = 1
         zero_idx = row_check.nonzero()[:, 0]
         edge_e = edge_e.add(
-            torch.sparse.FloatTensor(zero_idx.repeat(2, 1), torch.ones(len(zero_idx)).to(device), torch.Size([N, N])))
+            torch.sparse_coo_tensor(zero_idx.repeat(2, 1), torch.ones(len(zero_idx)).to(device), torch.Size([N, N])))
         # edge_e: E
         h_prime = torch.sparse.mm(edge_e, data)
         assert not torch.isnan(h_prime).any()
@@ -155,13 +155,13 @@ class VariationalGNN(nn.Module):
         length = data.size()[0]
         nonzero = data.nonzero()
         if nonzero.size()[0] == 0:
-            return torch.LongTensor([[0], [0]]), torch.LongTensor([[length + 1], [length + 1]])
+            return torch.LongTensor([[0], [0]]).to(device), torch.LongTensor([[length + 1], [length + 1]]).to(device)
         if self.training:
             mask = torch.rand(nonzero.size()[0])
             mask = mask > 0.05
             nonzero = nonzero[mask]
             if nonzero.size()[0] == 0:
-                return torch.LongTensor([[0], [0]]), torch.LongTensor([[length + 1], [length + 1]])
+                return torch.LongTensor([[0], [0]]).to(device), torch.LongTensor([[length + 1], [length + 1]]).to(device)
         nonzero = nonzero.transpose(0, 1) + 1
         lengths = nonzero.size()[1]
         input_edges = torch.cat((nonzero.repeat(1, lengths),
@@ -195,10 +195,12 @@ class VariationalGNN(nn.Module):
             mu = h_prime[:, 0, :]
             logvar = h_prime[:, 1, :]
             h_prime = self.reparameterise(mu, logvar)
-            mu = mu[data, :]
-            logvar = logvar[data, :]
+            # KL over the patient's observed nodes (feature i is node i + 1; node 0 is padding)
+            observed = data.bool().nonzero().squeeze(-1) + 1
+            mu = mu[observed, :]
+            logvar = logvar[observed, :]
         h_prime = self.out_att(output_edges, h_prime)
-        if self.variational:
+        if self.variational and mu.size()[0] > 0:
             return h_prime[-1], 0.5 * torch.sum(logvar.exp() - logvar - 1 + mu.pow(2)) / mu.size()[0]
         else:
             return h_prime[-1], torch.tensor(0.0).to(device)

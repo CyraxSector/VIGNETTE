@@ -21,8 +21,8 @@ def train(data, model, optim, criterion, lbd, max_clip_norm=5):
     kld = kld.sum()
     bce = criterion(logits, label)
     loss = bce + lbd * kld
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_clip_norm)
     loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_clip_norm)
     optim.step()
     return loss.item(), kld.item(), bce.item()
 
@@ -37,7 +37,8 @@ def evaluate(model, data_iter, length):
         input = data[:, :-1].to(device)
         label = data[:, -1]
         batch_size = len(label)
-        probability, _ = model(input)
+        with torch.no_grad():
+            probability, _ = model(input)
         probability = torch.sigmoid(probability.squeeze(-1).detach())
         predicted = probability > 0.5
         y_true[pointer: pointer + batch_size] = label.numpy()

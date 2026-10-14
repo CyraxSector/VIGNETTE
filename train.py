@@ -29,7 +29,7 @@ def main():
     parser.add_argument('--batch_size', type=int, default=32, help='batch_size')
     parser.add_argument('--dropout', type=float, default=0.4, help='dropout')
     parser.add_argument('--reg', type=str, default="True", help='regularization')
-    parser.add_argument('--lbd', type=int, default=1.0, help='regularization')
+    parser.add_argument('--lbd', type=float, default=1.0, help='regularization')
 
     args = parser.parse_args()
     result_path = args.result_path
