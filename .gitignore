@@ -1,0 +1,23 @@
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Never commit MIMIC data or patient-level derivatives (PhysioNet DUA)
+mimic/
+mimic-iv*/
+*.csv
+*.csv.gz
+*.parquet
+*_csr.pkl
+
+# Training outputs
+results/
+checkpoints/
+*.log
