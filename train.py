@@ -30,6 +30,7 @@ def main():
     parser.add_argument('--dropout', type=float, default=0.4, help='dropout')
     parser.add_argument('--reg', type=str, default="True", help='regularization')
     parser.add_argument('--lbd', type=float, default=1.0, help='regularization')
+    parser.add_argument('--mask_rate', type=float, default=0.1, help='fraction of observed codes dropped per patient during training')
 
     args = parser.parse_args()
     result_path = args.result_path
@@ -69,7 +70,8 @@ def main():
     device_ids = range(torch.cuda.device_count())
     # eICU has 1 feature on previous readmission that we didn't include in the graph
     model = VariationalGNN(in_feature, out_feature, num_of_nodes, n_heads, n_layers,
-                           dropout=dropout, alpha=alpha, variational=args.reg, none_graph_features=0).to(device)
+                           dropout=dropout, alpha=alpha, variational=args.reg, none_graph_features=0,
+                           mask_rate=args.mask_rate).to(device)
     model = nn.DataParallel(model, device_ids=device_ids)
     val_loader = DataLoader(dataset=EHRData(val_x, val_y), batch_size=BATCH_SIZE,
                             collate_fn=collate_fn, num_workers=torch.cuda.device_count(), shuffle=False)

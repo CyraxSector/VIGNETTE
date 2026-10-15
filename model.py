@@ -109,6 +109,9 @@ class GraphLayer(nn.Module):
                 dim=0)
         h_prime = self.dropout(h_prime)
         if self.concat:
+            # Project concatenated heads back to hidden_features; single head keeps the original path
+            if self.num_of_heads > 1:
+                h_prime = self.V(h_prime)
             return F.elu(self.norm(h_prime))
         else:
             return self.V(F.relu(self.norm(h_prime)))
@@ -117,9 +120,10 @@ class GraphLayer(nn.Module):
 class VariationalGNN(nn.Module):
 
     def __init__(self, in_features, out_features, num_of_nodes, n_heads, n_layers,
-                 dropout, alpha, variational=True, none_graph_features=0, concat=True):
+                 dropout, alpha, variational=True, none_graph_features=0, concat=True, mask_rate=0.1):
         super(VariationalGNN, self).__init__()
         self.variational = variational
+        self.mask_rate = mask_rate
         self.num_of_nodes = num_of_nodes + 1 - none_graph_features
         self.embed = nn.Embedding(self.num_of_nodes, in_features, padding_idx=0)
         self.in_att = clones(
@@ -158,7 +162,7 @@ class VariationalGNN(nn.Module):
             return torch.LongTensor([[0], [0]]).to(device), torch.LongTensor([[length + 1], [length + 1]]).to(device)
         if self.training:
             mask = torch.rand(nonzero.size()[0])
-            mask = mask > 0.05
+            mask = mask > self.mask_rate
             nonzero = nonzero[mask]
             if nonzero.size()[0] == 0:
                 return torch.LongTensor([[0], [0]]).to(device), torch.LongTensor([[length + 1], [length + 1]]).to(device)
