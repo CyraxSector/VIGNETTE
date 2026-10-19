@@ -27,18 +27,14 @@ def src(path):
     return f"read_csv('{path}', header=true, all_varchar=true, max_line_size=10000000)"
 
 
-def load_phecodes(con, icd9_path, icd10_path):
-    rows = []
-    for version, path in [(9, icd9_path), (10, icd10_path)]:
-        df = pd.read_csv(path, dtype=str, encoding_errors='replace')
-        cols = {c.lower(): c for c in df.columns}
-        icd = next(cols[c] for c in cols if c.startswith('icd'))
-        phe = next(cols[c] for c in cols if c == 'phecode')
-        for code, phecode in zip(df[icd], df[phe]):
-            if isinstance(code, str) and isinstance(phecode, str) and phecode.strip():
-                rows.append((version, code.strip().upper().replace('.', ''), phecode.strip()))
-    con.execute("CREATE TABLE phecode_map (icd_version INT, icd_code VARCHAR, phecode VARCHAR)")
-    con.executemany("INSERT INTO phecode_map VALUES (?, ?, ?)", rows)
+def load_phecodes(con, path):
+    # Phecode map v1.2 with ICD-9 and ICD-10-CM
+    df = pd.read_csv(path, dtype=str, encoding_errors='replace').dropna(subset=['ICD', 'Flag', 'Phecode'])
+    df = pd.DataFrame({'icd_version': df.Flag.astype(int),
+                       'icd_code': df.ICD.str.strip().str.upper().str.replace('.', '', regex=False),
+                       'phecode': df.Phecode.str.strip()}).drop_duplicates()
+    con.register('phecode_df', df)
+    con.execute("CREATE TABLE phecode_map AS SELECT * FROM phecode_df")
 
 
 def build_cohort(con, hosp, min_age):
@@ -237,8 +233,7 @@ def main():
     parser.add_argument('--min_age', type=int, default=50, help='minimum age at index admission')
     parser.add_argument('--dx_vocab', type=str, default='phecode', choices=['phecode', 'icd'],
                         help='phecode harmonizes ICD-9 and ICD-10; icd keeps raw codes per version')
-    parser.add_argument('--phecode_icd9', type=str, default=f'{home}/maps/phecode_icd9_rolled.csv')
-    parser.add_argument('--phecode_icd10', type=str, default=f'{home}/maps/Phecode_map_v1_2_icd10cm_beta.csv')
+    parser.add_argument('--phecode_map', type=str, default=f'{home}/maps/Phecode_map_v1_2_icd9_icd10cm.csv')
     parser.add_argument('--no_labs', action='store_true', help='skip first-24h lab features')
     parser.add_argument('--no_meds', action='store_true', help='skip prescription features')
     parser.add_argument('--min_count', type=int, default=10, help='minimum training patients per code')
@@ -266,7 +261,7 @@ def main():
                   args.val_frac, args.test_frac, args.seed)
 
     if args.dx_vocab == 'phecode':
-        load_phecodes(con, args.phecode_icd9, args.phecode_icd10)
+        load_phecodes(con, args.phecode_map)
         n_dx, n_mapped = con.execute("""
             SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM phecode_map m
                 WHERE m.icd_version = d.icd_version AND m.icd_code = d.icd_code))
