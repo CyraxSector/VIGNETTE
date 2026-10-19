@@ -1,0 +1,287 @@
+"""
+Build the VIGNETTE ADRD cohort from MIMIC-IV 2.2 and MIMIC-IV-Note 2.2.
+"""
+import argparse
+import json
+import os
+import pickle
+
+import duckdb
+import numpy as np
+import pandas as pd
+from scipy.sparse import csr_matrix
+
+from adrd_codes import SUBTYPES, sql_rules
+from note_sections import DISCHARGE_SECTIONS, RADIOLOGY_SECTIONS, header_stats, to_long
+
+LAB_BINS = [-10, -3, -1, -0.5, 0.5, 1, 3, 10]
+SPLITS = ['train', 'validation', 'test', 'temporal_test']
+
+
+def small(n, k=10):
+    n = int(n)
+    return n if n == 0 or n >= k else f'<{k}'
+
+
+def src(path):
+    return f"read_csv('{path}', header=true, all_varchar=true, max_line_size=10000000)"
+
+
+def load_phecodes(con, icd9_path, icd10_path):
+    rows = []
+    for version, path in [(9, icd9_path), (10, icd10_path)]:
+        df = pd.read_csv(path, dtype=str, encoding_errors='replace')
+        cols = {c.lower(): c for c in df.columns}
+        icd = next(cols[c] for c in cols if c.startswith('icd'))
+        phe = next(cols[c] for c in cols if c == 'phecode')
+        for code, phecode in zip(df[icd], df[phe]):
+            if isinstance(code, str) and isinstance(phecode, str) and phecode.strip():
+                rows.append((version, code.strip().upper().replace('.', ''), phecode.strip()))
+    con.execute("CREATE TABLE phecode_map (icd_version INT, icd_code VARCHAR, phecode VARCHAR)")
+    con.executemany("INSERT INTO phecode_map VALUES (?, ?, ?)", rows)
+
+
+def build_cohort(con, hosp, min_age):
+    con.execute("CREATE TABLE adrd_rules (icd_version INT, prefix VARCHAR, subtype VARCHAR)")
+    con.executemany("INSERT INTO adrd_rules VALUES (?, ?, ?)", sql_rules())
+    con.execute(f"""
+        CREATE TABLE dx AS
+        SELECT CAST(subject_id AS BIGINT) subject_id, CAST(hadm_id AS BIGINT) hadm_id,
+               CAST(seq_num AS INT) seq_num, CAST(icd_version AS INT) icd_version,
+               upper(trim(icd_code)) icd_code
+        FROM {src(hosp + '/diagnoses_icd.csv.gz')}""")
+    con.execute(f"""
+        CREATE TABLE adm AS
+        SELECT CAST(subject_id AS BIGINT) subject_id, CAST(hadm_id AS BIGINT) hadm_id,
+               CAST(admittime AS TIMESTAMP) admittime, CAST(dischtime AS TIMESTAMP) dischtime,
+               admission_type, discharge_location, insurance, race,
+               CAST(hospital_expire_flag AS INT) hospital_expire_flag
+        FROM {src(hosp + '/admissions.csv.gz')}""")
+    con.execute(f"""
+        CREATE TABLE pat AS
+        SELECT CAST(subject_id AS BIGINT) subject_id, gender, CAST(anchor_age AS INT) anchor_age,
+               CAST(anchor_year AS INT) anchor_year, anchor_year_group, CAST(dod AS DATE) dod
+        FROM {src(hosp + '/patients.csv.gz')}""")
+    con.execute("""
+        CREATE TABLE adrd_dx AS
+        SELECT d.subject_id, d.hadm_id, d.seq_num, r.subtype
+        FROM dx d JOIN adrd_rules r
+          ON d.icd_version = r.icd_version AND starts_with(d.icd_code, r.prefix)""")
+    flags = ',\n'.join(f"bool_or(subtype = '{s}') AS adrd_{s}" for s in SUBTYPES)
+    con.execute(f"""
+        CREATE TABLE cohort_all AS
+        WITH idx AS (
+            SELECT a.* FROM adm a
+            WHERE a.hadm_id IN (SELECT hadm_id FROM adrd_dx)
+            QUALIFY row_number() OVER (PARTITION BY a.subject_id ORDER BY a.admittime, a.hadm_id) = 1
+        ), sub AS (
+            SELECT hadm_id, {flags}, bool_or(seq_num = 1) AS adrd_principal
+            FROM adrd_dx GROUP BY hadm_id
+        )
+        SELECT i.*, p.gender, p.anchor_year_group,
+               p.anchor_age + year(i.admittime) - p.anchor_year AS age,
+               s.* EXCLUDE (hadm_id),
+               (SELECT count(*) FROM adm a2 WHERE a2.subject_id = i.subject_id
+                  AND a2.admittime < i.admittime) AS n_prior_admissions,
+               coalesce(p.dod <= CAST(i.dischtime AS DATE) + INTERVAL 365 DAY, false) AS death_1y,
+               coalesce((SELECT min(a3.admittime) FROM adm a3 WHERE a3.subject_id = i.subject_id
+                  AND a3.admittime > i.dischtime) <= i.dischtime + INTERVAL 30 DAY, false) AS readmit_30d
+        FROM idx i JOIN pat p USING (subject_id) JOIN sub s USING (hadm_id)""")
+    attrition = [('patients with an ADRD admission', con.execute("SELECT count(*) FROM cohort_all").fetchone()[0])]
+    con.execute(f"CREATE TABLE cohort AS SELECT * FROM cohort_all WHERE age >= {min_age}")
+    attrition.append((f'age >= {min_age} at index', con.execute("SELECT count(*) FROM cohort").fetchone()[0]))
+    return attrition
+
+
+def load_notes(con, note_dir):
+    con.execute(f"""
+        CREATE TABLE discharge AS
+        SELECT n.note_id, CAST(n.subject_id AS BIGINT) subject_id, CAST(n.hadm_id AS BIGINT) hadm_id,
+               CAST(n.charttime AS TIMESTAMP) charttime, n.text
+        FROM {src(note_dir + '/note/discharge.csv.gz')} n
+        WHERE CAST(n.hadm_id AS BIGINT) IN (SELECT hadm_id FROM cohort)""")
+    # Radiology hadm_id is often missing; fall back to the index admission window
+    con.execute(f"""
+        CREATE TABLE radiology AS
+        SELECT n.note_id, c.subject_id, c.hadm_id, CAST(n.charttime AS TIMESTAMP) charttime, n.text
+        FROM {src(note_dir + '/note/radiology.csv.gz')} n
+        JOIN cohort c ON CAST(n.subject_id AS BIGINT) = c.subject_id
+        WHERE CAST(n.hadm_id AS BIGINT) = c.hadm_id
+           OR (n.hadm_id IS NULL AND CAST(n.charttime AS TIMESTAMP) BETWEEN c.admittime AND c.dischtime)""")
+
+
+def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
+    df = con.execute("SELECT subject_id, anchor_year_group FROM cohort ORDER BY subject_id").df()
+    rng = np.random.default_rng(seed)
+    split = np.where(df.anchor_year_group.isin(temporal_groups), 'temporal_test', '')
+    dev = np.flatnonzero(split == '')
+    dev = dev[rng.permutation(len(dev))]
+    n_val, n_test = int(len(dev) * val_frac), int(len(dev) * test_frac)
+    split[dev[:n_val]] = 'validation'
+    split[dev[n_val:n_val + n_test]] = 'test'
+    split[dev[n_val + n_test:]] = 'train'
+    df['split'] = split
+    con.register('split_df', df[['subject_id', 'split']])
+    con.execute("CREATE TABLE splits AS SELECT * FROM split_df")
+    con.execute("CREATE OR REPLACE TABLE cohort AS SELECT c.*, s.split FROM cohort c JOIN splits s USING (subject_id)")
+
+
+def build_tokens(con, hosp, dx_vocab, use_labs, use_meds):
+    if dx_vocab == 'phecode':
+        dx_sql = """SELECT DISTINCT c.subject_id, 'phe:' || m.phecode AS token
+                    FROM cohort c JOIN dx d USING (hadm_id)
+                    JOIN phecode_map m ON m.icd_version = d.icd_version AND m.icd_code = d.icd_code"""
+    else:
+        dx_sql = """SELECT DISTINCT c.subject_id, 'dx' || d.icd_version || ':' || d.icd_code AS token
+                    FROM cohort c JOIN dx d USING (hadm_id)"""
+    parts = [dx_sql]
+    if use_labs:
+        con.execute(f"""
+            CREATE TABLE labs AS
+            SELECT c.subject_id, c.split, CAST(l.itemid AS INT) itemid, CAST(l.valuenum AS DOUBLE) valuenum
+            FROM {src(hosp + '/labevents.csv.gz')} l
+            JOIN cohort c ON CAST(l.hadm_id AS BIGINT) = c.hadm_id
+            WHERE l.valuenum IS NOT NULL AND l.valuenum <> ''
+              AND CAST(l.charttime AS TIMESTAMP) < c.admittime + INTERVAL 1 DAY""")
+        # Lab z-score bins as in the NYU preprocessing; mean/std from the training split only
+        cases = ' '.join(f"WHEN z < {b} THEN '({b})'" for b in LAB_BINS)
+        parts.append(f"""
+            SELECT DISTINCT l.subject_id, 'lab:' || l.itemid || '_' || CASE {cases} ELSE '(>10)' END AS token
+            FROM (SELECT l.*, (l.valuenum - s.mu) / s.sd AS z FROM labs l JOIN (
+                    SELECT itemid, avg(valuenum) mu, stddev_samp(valuenum) sd FROM labs
+                    WHERE split = 'train' GROUP BY itemid HAVING stddev_samp(valuenum) > 0
+                 ) s USING (itemid)) l""")
+    if use_meds:
+        parts.append(f"""
+            SELECT DISTINCT c.subject_id, 'rx:' || lower(trim(p.drug)) AS token
+            FROM {src(hosp + '/prescriptions.csv.gz')} p
+            JOIN cohort c ON CAST(p.hadm_id AS BIGINT) = c.hadm_id
+            WHERE p.drug IS NOT NULL""")
+    con.execute("CREATE TABLE tokens AS " + '\nUNION\n'.join(parts))
+
+
+def export_features(con, out_dir, min_count, label):
+    vocab = [t for t, in con.execute(f"""
+        SELECT token FROM tokens JOIN splits USING (subject_id) WHERE split = 'train'
+        GROUP BY token HAVING count(*) >= {min_count} ORDER BY token""").fetchall()]
+    index = {t: i for i, t in enumerate(vocab)}
+    tokens = con.execute("SELECT subject_id, token FROM tokens").df()
+    tokens = tokens[tokens.token.isin(index)]
+    stats = {}
+    for split in SPLITS:
+        pts = con.execute(f"SELECT subject_id, {label} FROM cohort WHERE split = '{split}' ORDER BY subject_id").df()
+        if len(pts) == 0:
+            continue
+        row = {s: i for i, s in enumerate(pts.subject_id)}
+        t = tokens[tokens.subject_id.isin(row)]
+        x = csr_matrix((np.ones(len(t), dtype=np.float32),
+                        (t.subject_id.map(row).values, t.token.map(index).values)),
+                       shape=(len(pts), len(vocab)))
+        y = pts[label].astype(int).values
+        with open(os.path.join(out_dir, f'{split}_csr.pkl'), 'wb') as f:
+            pickle.dump((x, y), f)
+        with open(os.path.join(out_dir, f'{split}_ids.pkl'), 'wb') as f:
+            pickle.dump(pts.subject_id.values, f)
+        n_codes = np.asarray(x.sum(axis=1)).ravel()
+        stats[split] = {'patients': small(len(pts)), f'{label}': small(y.sum()),
+                        'codes_per_patient_median': float(np.median(n_codes)),
+                        'patients_without_codes': small((n_codes == 0).sum())}
+    with open(os.path.join(out_dir, 'vocab.json'), 'w') as f:
+        json.dump(vocab, f)
+    by_type = {}
+    for t in vocab:
+        by_type[t.split(':')[0]] = by_type.get(t.split(':')[0], 0) + 1
+    return {'vocab_size': len(vocab), 'vocab_by_type': by_type, 'splits': stats}
+
+
+def export_notes(con, out_dir):
+    out = {}
+    for table, sections in [('discharge', DISCHARGE_SECTIONS), ('radiology', RADIOLOGY_SECTIONS)]:
+        notes = con.execute(f"SELECT note_id, subject_id, hadm_id, text FROM {table}").fetchall()
+        rows = to_long(notes, sections)
+        con.execute(f"""CREATE TABLE {table}_sections (note_id VARCHAR, subject_id BIGINT, hadm_id BIGINT,
+                        section VARCHAR, text VARCHAR, n_chars INT)""")
+        con.executemany(f"INSERT INTO {table}_sections VALUES (?, ?, ?, ?, ?, ?)", rows)
+        con.execute(f"COPY {table}_sections TO '{out_dir}/{table}_sections.parquet' (FORMAT parquet)")
+        hs = header_stats((n[3] for n in notes), sections)
+        out[table] = {'notes': small(hs['n_notes']),
+                      'section_coverage': {s: small(c) for s, c in hs['coverage'].items()},
+                      'frequent_unknown_headers': hs['frequent_unknown_headers']}
+    return out
+
+
+def summarize(con):
+    q = lambda sql: con.execute(sql).fetchone()
+    n, female, age_q1, age_med, age_q3 = q("""
+        SELECT count(*), sum(CAST(gender = 'F' AS INT)),
+               quantile_cont(age, 0.25), median(age), quantile_cont(age, 0.75) FROM cohort""")
+    out = {'patients': small(n), 'female': small(female),
+           'age_median_iqr': [float(age_med), float(age_q1), float(age_q3)]}
+    for col in [f'adrd_{s}' for s in SUBTYPES] + ['adrd_principal', 'hospital_expire_flag', 'death_1y', 'readmit_30d']:
+        out[col] = small(q(f"SELECT sum(CAST({col} AS INT)) FROM cohort")[0])
+    out['anchor_year_group'] = {g: small(c) for g, c in con.execute(
+        "SELECT anchor_year_group, count(*) FROM cohort GROUP BY 1 ORDER BY 1").fetchall()}
+    out['split'] = {s: small(c) for s, c in con.execute(
+        "SELECT split, count(*) FROM cohort GROUP BY 1 ORDER BY 1").fetchall()}
+    out['with_discharge_note'] = small(q(
+        "SELECT count(DISTINCT hadm_id) FROM discharge")[0])
+    return out
+
+
+def main():
+    home = os.path.expanduser('~/data/mimic')
+    parser = argparse.ArgumentParser(description='Build the VIGNETTE ADRD cohort')
+    parser.add_argument('--mimic_dir', type=str, default=f'{home}/mimic-iv/2.2', help='MIMIC-IV root (contains hosp/)')
+    parser.add_argument('--note_dir', type=str, default=f'{home}/mimic-iv-note/2.2', help='MIMIC-IV-Note root (contains note/)')
+    parser.add_argument('--out_dir', type=str, default=f'{home}/derived/vignette', help='output directory')
+    parser.add_argument('--min_age', type=int, default=50, help='minimum age at index admission')
+    parser.add_argument('--dx_vocab', type=str, default='phecode', choices=['phecode', 'icd'],
+                        help='phecode harmonizes ICD-9 and ICD-10; icd keeps raw codes per version')
+    parser.add_argument('--phecode_icd9', type=str, default=f'{home}/maps/phecode_icd9_rolled.csv')
+    parser.add_argument('--phecode_icd10', type=str, default=f'{home}/maps/Phecode_map_v1_2_icd10cm_beta.csv')
+    parser.add_argument('--no_labs', action='store_true', help='skip first-24h lab features')
+    parser.add_argument('--no_meds', action='store_true', help='skip prescription features')
+    parser.add_argument('--min_count', type=int, default=10, help='minimum training patients per code')
+    parser.add_argument('--temporal_test_groups', type=str, default='2017 - 2019',
+                        help='comma-separated anchor_year_group values held out for temporal replication')
+    parser.add_argument('--val_frac', type=float, default=0.1)
+    parser.add_argument('--test_frac', type=float, default=0.1)
+    parser.add_argument('--allow_missing_note', action='store_true', help='keep index admissions without a discharge note')
+    parser.add_argument('--label', type=str, default='hospital_expire_flag',
+                        choices=['hospital_expire_flag', 'death_1y', 'readmit_30d'], help='y in the *_csr.pkl files')
+    parser.add_argument('--seed', type=int, default=0)
+    args = parser.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    hosp = os.path.join(args.mimic_dir, 'hosp')
+    con = duckdb.connect()
+
+    attrition = build_cohort(con, hosp, args.min_age)
+    load_notes(con, args.note_dir)
+    if not args.allow_missing_note:
+        con.execute("DELETE FROM cohort WHERE hadm_id NOT IN (SELECT hadm_id FROM discharge)")
+        attrition.append(('index admission has a discharge note', con.execute("SELECT count(*) FROM cohort").fetchone()[0]))
+    con.execute("DELETE FROM radiology WHERE hadm_id NOT IN (SELECT hadm_id FROM cohort)")
+    assign_splits(con, [g.strip() for g in args.temporal_test_groups.split(',')],
+                  args.val_frac, args.test_frac, args.seed)
+
+    if args.dx_vocab == 'phecode':
+        load_phecodes(con, args.phecode_icd9, args.phecode_icd10)
+        n_dx, n_mapped = con.execute("""
+            SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM phecode_map m
+                WHERE m.icd_version = d.icd_version AND m.icd_code = d.icd_code))
+            FROM cohort c JOIN dx d USING (hadm_id)""").fetchone()
+    build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds)
+    summary = {'attrition': [(step, small(n)) for step, n in attrition], 'cohort': summarize(con)}
+    if args.dx_vocab == 'phecode':
+        summary['dx_rows_mapped_to_phecode'] = round(n_mapped / max(n_dx, 1), 4)
+    summary['features'] = export_features(con, args.out_dir, args.min_count, args.label)
+    summary['notes'] = export_notes(con, args.out_dir)
+    con.execute(f"COPY cohort TO '{args.out_dir}/cohort.parquet' (FORMAT parquet)")
+    with open(os.path.join(args.out_dir, 'summary.json'), 'w') as f:
+        json.dump(summary, f, indent=2)
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == '__main__':
+    main()
