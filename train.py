@@ -9,14 +9,9 @@ import pickle
 from tqdm import tqdm
 from datetime import datetime
 from model import VariationalGNN
-from utils import train, evaluate, EHRData, collate_fn
+from utils import train, evaluate, EHRData, collate_fn, device
 import os
 import logging
-if torch.cuda.is_available():
-    device = 'cuda'
-else:
-    device = 'cpu'
-print(device)
 
 def main():
     parser = argparse.ArgumentParser(description='configuraitons')

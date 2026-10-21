@@ -1,12 +1,20 @@
+import os
 import torch
 import numpy as np
 from sklearn.metrics import precision_recall_curve, auc
 from torch.utils.data import Dataset
 
-if torch.cuda.is_available():
-    device = 'cuda'
-else:
-    device = 'cpu'
+def get_device():
+    if os.environ.get('VIGNETTE_DEVICE'):
+        return os.environ['VIGNETTE_DEVICE']
+    if torch.cuda.is_available():
+        return 'cuda'
+    if torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+device = get_device()
 print(device)
 
 

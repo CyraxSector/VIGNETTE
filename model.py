@@ -3,12 +3,7 @@ import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
 import copy
-
-if torch.cuda.is_available():
-    device = 'cuda'
-else:
-    device = 'cpu'
-print(device)
+from utils import device
 
 def clones(module, N):
     return nn.ModuleList([copy.deepcopy(module) for _ in range(N)])
@@ -161,7 +156,7 @@ class VariationalGNN(nn.Module):
         if nonzero.size()[0] == 0:
             return torch.LongTensor([[0], [0]]).to(device), torch.LongTensor([[length + 1], [length + 1]]).to(device)
         if self.training:
-            mask = torch.rand(nonzero.size()[0])
+            mask = torch.rand(nonzero.size()[0], device=nonzero.device)
             mask = mask > self.mask_rate
             nonzero = nonzero[mask]
             if nonzero.size()[0] == 0:
