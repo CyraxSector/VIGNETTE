@@ -13,6 +13,7 @@ import pandas as pd
 from scipy.sparse import csr_matrix
 
 from adrd_codes import SUBTYPES, sql_rules
+from frailty_codes import FALLS, GOALS_OF_CARE, HFRS_EXCLUDE
 from note_sections import DISCHARGE_SECTIONS, RADIOLOGY_SECTIONS, header_stats, to_long
 
 LAB_BINS = [-10, -3, -1, -0.5, 0.5, 1, 3, 10]
@@ -34,8 +35,28 @@ def load_phecodes(con, path):
     df = pd.DataFrame({'icd_version': df.Flag.astype(int),
                        'icd_code': df.ICD.str.strip().str.upper().str.replace('.', '', regex=False),
                        'phecode': df.Phecode.str.strip()}).drop_duplicates()
+    # Phecodes >= 1000 exist only for ICD-10 codes, so they would mark the coding era
+    df = df[pd.to_numeric(df.phecode, errors='coerce') < 1000]
     con.register('phecode_df', df)
     con.execute("CREATE TABLE phecode_map AS SELECT * FROM phecode_df")
+
+
+def load_context_rules(con, hfrs_table, gem_dir):
+    # ICD-10 prefixes for frailty (HFRS) and goals-of-care tokens, and an ICD-9 -> ICD-10 bridge from the GEMs
+    hfrs = pd.read_csv(hfrs_table, dtype=str)
+    rules = [(c, f'hfrs:{c}') for c in hfrs.icd10_category if c not in HFRS_EXCLUDE and c not in FALLS]
+    rules += [(p, 'hfrs:falls') for p in FALLS]
+    rules += [(p, f'goc:{name}') for p, name in GOALS_OF_CARE.items()]
+    con.execute("CREATE TABLE context_rules (prefix VARCHAR, token VARCHAR)")
+    con.executemany("INSERT INTO context_rules VALUES (?, ?)", rules)
+    gem = pd.read_csv(os.path.join(gem_dir, '2018_I9gem.txt'), sep=r'\s+', header=None,
+                      names=['icd_code', 'icd10_code', 'flags'], dtype=str)
+    gem = gem[gem['flags'].str[1] == '0']
+    con.register('gem_df', gem[['icd_code', 'icd10_code']].drop_duplicates())
+    con.execute("""
+        CREATE TABLE icd10_bridge AS
+        SELECT 9 AS icd_version, icd_code, icd10_code FROM gem_df
+        UNION SELECT DISTINCT 10, icd_code, icd_code FROM dx WHERE icd_version = 10""")
 
 
 def build_cohort(con, hosp, min_age):
@@ -131,13 +152,19 @@ def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
 
 def build_tokens(con, hosp, dx_vocab, use_labs, use_meds):
     if dx_vocab == 'phecode':
-        dx_sql = """SELECT DISTINCT c.subject_id, 'phe:' || m.phecode AS token
+        parts = ["""SELECT DISTINCT c.subject_id, 'phe:' || m.phecode AS token
                     FROM cohort c JOIN dx d USING (hadm_id)
-                    JOIN phecode_map m ON m.icd_version = d.icd_version AND m.icd_code = d.icd_code"""
+                    JOIN phecode_map m ON m.icd_version = d.icd_version AND m.icd_code = d.icd_code""",
+                 # Codes without a phecode: frailty and goals-of-care tokens via their ICD-10 equivalent
+                 """SELECT DISTINCT c.subject_id, r.token
+                    FROM cohort c JOIN dx d USING (hadm_id)
+                    JOIN icd10_bridge b ON b.icd_version = d.icd_version AND b.icd_code = d.icd_code
+                    JOIN context_rules r ON starts_with(b.icd10_code, r.prefix)
+                    WHERE NOT EXISTS (SELECT 1 FROM phecode_map m
+                                      WHERE m.icd_version = d.icd_version AND m.icd_code = d.icd_code)"""]
     else:
-        dx_sql = """SELECT DISTINCT c.subject_id, 'dx' || d.icd_version || ':' || d.icd_code AS token
-                    FROM cohort c JOIN dx d USING (hadm_id)"""
-    parts = [dx_sql]
+        parts = ["""SELECT DISTINCT c.subject_id, 'dx' || d.icd_version || ':' || d.icd_code AS token
+                    FROM cohort c JOIN dx d USING (hadm_id)"""]
     if use_labs:
         con.execute(f"""
             CREATE TABLE labs AS
@@ -241,6 +268,9 @@ def main():
     parser.add_argument('--dx_vocab', type=str, default='phecode', choices=['phecode', 'icd'],
                         help='phecode harmonizes ICD-9 and ICD-10; icd keeps raw codes per version')
     parser.add_argument('--phecode_map', type=str, default=f'{home}/maps/Phecode_map_v1_2_icd9_icd10cm.csv')
+    parser.add_argument('--hfrs_table', type=str, default=f'{home}/maps/hfrs_gilbert2018_tableA2.csv',
+                        help='HFRS ICD-10 categories (Gilbert et al. 2018, Table A2)')
+    parser.add_argument('--gem_dir', type=str, default=f'{home}/maps/gems', help='CMS 2018 ICD-10-CM GEMs')
     parser.add_argument('--no_labs', action='store_true', help='skip first-24h lab features')
     parser.add_argument('--no_meds', action='store_true', help='skip prescription features')
     parser.add_argument('--min_count', type=int, default=10, help='minimum training patients per code')
@@ -269,14 +299,21 @@ def main():
 
     if args.dx_vocab == 'phecode':
         load_phecodes(con, args.phecode_map)
-        n_dx, n_mapped = con.execute("""
-            SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM phecode_map m
-                WHERE m.icd_version = d.icd_version AND m.icd_code = d.icd_code))
-            FROM cohort c JOIN dx d USING (hadm_id)""").fetchone()
+        load_context_rules(con, args.hfrs_table, args.gem_dir)
     build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds)
     summary = {'attrition': [(step, small(n)) for step, n in attrition], 'cohort': summarize(con)}
     if args.dx_vocab == 'phecode':
-        summary['dx_rows_mapped_to_phecode'] = round(n_mapped / max(n_dx, 1), 4)
+        summary['dx_row_coverage'] = {f'icd{v}': {'phecode': round(p / n, 4), 'context_only': round(x / n, 4)}
+                                      for v, n, p, x in con.execute("""
+            SELECT d.icd_version, count(*),
+                   count(*) FILTER (WHERE m.has_phe),
+                   count(*) FILTER (WHERE NOT coalesce(m.has_phe, false) AND EXISTS (
+                       SELECT 1 FROM icd10_bridge b JOIN context_rules r ON starts_with(b.icd10_code, r.prefix)
+                       WHERE b.icd_version = d.icd_version AND b.icd_code = d.icd_code))
+            FROM cohort c JOIN dx d USING (hadm_id)
+            LEFT JOIN (SELECT DISTINCT icd_version, icd_code, true AS has_phe FROM phecode_map) m
+                   ON m.icd_version = d.icd_version AND m.icd_code = d.icd_code
+            GROUP BY 1 ORDER BY 1""").fetchall()}
     summary['features'] = export_features(con, args.out_dir, args.min_count, args.label)
     summary['notes'] = export_notes(con, args.out_dir)
     con.execute(f"COPY cohort TO '{args.out_dir}/cohort.parquet' (FORMAT parquet)")
