@@ -17,6 +17,9 @@ from frailty_codes import FALLS, GOALS_OF_CARE, HFRS_EXCLUDE
 from note_sections import DISCHARGE_SECTIONS, RADIOLOGY_SECTIONS, header_stats, to_long
 
 LAB_BINS = [-10, -3, -1, -0.5, 0.5, 1, 3, 10]
+# Specimen quality indices (H, I, L) and toxicology screens (STX*, UTX*), which only exist in later years
+LAB_EXCLUDE = [50934, 50947, 51678, 51732, 51733, 51734, 51735, 51736, 51737,
+               52004, 52005, 52006, 52007, 52008, 52009, 52010, 52011, 52012, 52020]
 SPLITS = ['train', 'validation', 'test', 'temporal_test']
 
 
@@ -152,7 +155,8 @@ def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
 
 def build_tokens(con, hosp, dx_vocab, use_labs, use_meds):
     if dx_vocab == 'phecode':
-        parts = ["""SELECT DISTINCT c.subject_id, 'phe:' || m.phecode AS token
+        # Integer phecodes: the leaf level often splits one concept differently for ICD-9 and ICD-10
+        parts = ["""SELECT DISTINCT c.subject_id, 'phe:' || split_part(m.phecode, '.', 1) AS token
                     FROM cohort c JOIN dx d USING (hadm_id)
                     JOIN phecode_map m ON m.icd_version = d.icd_version AND m.icd_code = d.icd_code""",
                  # Codes without a phecode: frailty and goals-of-care tokens via their ICD-10 equivalent
@@ -172,6 +176,7 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds):
             FROM {src(hosp + '/labevents.csv.gz')} l
             JOIN cohort c ON CAST(l.hadm_id AS BIGINT) = c.hadm_id
             WHERE l.valuenum IS NOT NULL AND l.valuenum <> ''
+              AND CAST(l.itemid AS INT) NOT IN ({', '.join(map(str, LAB_EXCLUDE))})
               AND CAST(l.charttime AS TIMESTAMP) < c.admittime + INTERVAL 1 DAY""")
         # Lab z-score bins as in the NYU preprocessing; mean/std from the training split only
         cases = ' '.join(f"WHEN z < {b} THEN '({b})'" for b in LAB_BINS)
