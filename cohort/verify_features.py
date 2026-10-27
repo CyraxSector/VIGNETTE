@@ -1,0 +1,151 @@
+"""
+Re-derive every feature token and check it against the output of build_cohort.py.
+"""
+import argparse
+import json
+import os
+import pickle
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+from verify_cohort import SPLITS, Report
+
+HFRS_DROPPED = {'F00', 'F01', 'F03', 'G30', 'G31', 'T83'}
+FALLS = {f'W{i:02d}' for i in range(20)}
+GOALS_OF_CARE = [('Z66', 'goc:dnr'), ('Z515', 'goc:palliative')]
+LAB_BINS = [-10, -3, -1, -0.5, 0.5, 1, 3, 10]
+
+
+def read(path, cols, where=''):
+    return duckdb.sql(f"SELECT {cols} FROM read_csv('{path}', header=true, all_varchar=true, "
+                      f"max_line_size=10000000) {where}").df()
+
+
+def diagnosis_tokens(hosp, maps, coh, r):
+    hadm2subj = coh.set_index('hadm_id').subject_id
+    dx = read(f'{hosp}/diagnoses_icd.csv.gz', 'hadm_id, icd_version, icd_code',
+              f"WHERE CAST(hadm_id AS BIGINT) IN ({','.join(map(str, coh.hadm_id))})")
+    dx = pd.DataFrame({'subject_id': dx.hadm_id.astype(int).map(hadm2subj), 'v': dx.icd_version.astype(int),
+                       'code': dx.icd_code.str.strip().str.upper()})
+    pm = pd.read_csv(maps['phecode'], dtype=str, encoding_errors='replace').dropna(subset=['ICD', 'Flag', 'Phecode'])
+    pm = pm[pd.to_numeric(pm.Phecode, errors='coerce') < 1000]
+    pm = pd.DataFrame({'v': pm.Flag.astype(int), 'code': pm.ICD.str.strip().str.upper().str.replace('.', '', regex=False),
+                       'phe': pm.Phecode.str.strip().str.split('.').str[0]}).drop_duplicates()
+    phe = dx.merge(pm, on=['v', 'code'])
+    tokens = [pd.DataFrame({'subject_id': phe.subject_id, 'token': 'phe:' + phe.phe})]
+
+    hfrs = pd.read_csv(maps['hfrs'], dtype=str).icd10_category
+    r.check('HFRS table has 109 unique categories', hfrs.nunique() == 109 == len(hfrs))
+    rules = [(c, f'hfrs:{c}') for c in hfrs if c not in HFRS_DROPPED and c not in FALLS]
+    rules += [(c, 'hfrs:falls') for c in sorted(FALLS)] + GOALS_OF_CARE
+    gem = pd.read_csv(f"{maps['gems']}/2018_I9gem.txt", sep=r'\s+', header=None, names=['code', 't', 'f'], dtype=str)
+    gem = gem[gem['f'].str[1] == '0']
+    unmapped = dx[~dx.set_index(['v', 'code']).index.isin(pm.set_index(['v', 'code']).index)]
+    icd10 = pd.concat([unmapped[unmapped.v == 10].assign(t=lambda d: d.code),
+                       unmapped[unmapped.v == 9].merge(gem[['code', 't']], on='code')])
+    ctx = [(s, tok) for s, t in zip(icd10.subject_id, icd10.t) for p, tok in rules if t.startswith(p)]
+    tokens.append(pd.DataFrame(ctx, columns=['subject_id', 'token']))
+    return tokens
+
+
+def lab_tokens(hosp, coh):
+    # Exclusions derived from the public lab dictionary labels, not copied from build_cohort.py
+    excluded = set(duckdb.sql(f"""SELECT itemid FROM read_csv('{hosp}/d_labitems.csv.gz', header=true)
+        WHERE regexp_matches(label, '^(STX|UTX)[0-9]+$') OR label IN ('H', 'I', 'L')""").df().itemid.astype(int))
+    lab = read(f'{hosp}/labevents.csv.gz', 'hadm_id, itemid, charttime, valuenum',
+               f"WHERE CAST(hadm_id AS BIGINT) IN ({','.join(map(str, coh.hadm_id))}) AND valuenum IS NOT NULL AND valuenum <> ''")
+    lab = lab.assign(hadm_id=lab.hadm_id.astype(int), itemid=lab.itemid.astype(int), x=lab.valuenum.astype(float),
+                     t=pd.to_datetime(lab.charttime)).merge(coh, on='hadm_id')
+    lab = lab[(lab.t < pd.to_datetime(lab.admittime) + pd.Timedelta(days=1)) & ~lab.itemid.isin(excluded)]
+    stats = lab[lab.split == 'train'].groupby('itemid').x.agg(['mean', 'std'])
+    lab = lab.merge(stats[stats['std'] > 0], left_on='itemid', right_index=True)
+    z = (lab.x - lab['mean']) / lab['std']
+    label = np.select([z < b for b in LAB_BINS], [f'({b})' for b in LAB_BINS], '(>10)')
+    return [pd.DataFrame({'subject_id': lab.subject_id, 'token': 'lab:' + lab.itemid.astype(str) + '_' + label})], excluded
+
+
+def drug_tokens(hosp, coh):
+    rx = read(f'{hosp}/prescriptions.csv.gz', 'hadm_id, drug',
+              f"WHERE CAST(hadm_id AS BIGINT) IN ({','.join(map(str, coh.hadm_id))}) AND drug IS NOT NULL")
+    return [pd.DataFrame({'subject_id': rx.hadm_id.astype(int).map(coh.set_index('hadm_id').subject_id),
+                          'token': 'rx:' + rx.drug.str.strip(' ').str.lower()})]
+
+
+def small_ints(o, path=''):
+    if isinstance(o, dict):
+        return [h for k, v in o.items() for h in small_ints(v, f'{path}/{k}')]
+    if isinstance(o, list):
+        return [h for i, v in enumerate(o) for h in small_ints(v, f'{path}[{i}]')]
+    return [path] if isinstance(o, int) and not isinstance(o, bool) and 1 <= o <= 9 else []
+
+
+def main():
+    home = os.path.expanduser('~/data/mimic')
+    parser = argparse.ArgumentParser(description='Verify the VIGNETTE feature outputs')
+    parser.add_argument('--mimic_dir', type=str, default=f'{home}/mimic-iv/2.2')
+    parser.add_argument('--out_dir', type=str, default=f'{home}/derived/vignette')
+    parser.add_argument('--phecode_map', type=str, default=f'{home}/maps/Phecode_map_v1_2_icd9_icd10cm.csv')
+    parser.add_argument('--hfrs_table', type=str, default=f'{home}/maps/hfrs_gilbert2018_tableA2.csv')
+    parser.add_argument('--gem_dir', type=str, default=f'{home}/maps/gems')
+    parser.add_argument('--min_count', type=int, default=10)
+    args = parser.parse_args()
+    hosp, out = os.path.join(args.mimic_dir, 'hosp'), args.out_dir
+    maps = {'phecode': args.phecode_map, 'hfrs': args.hfrs_table, 'gems': args.gem_dir}
+    r = Report()
+
+    coh = duckdb.sql(f"SELECT subject_id, hadm_id, admittime, split FROM '{out}/cohort.parquet'").df()
+    labs, lab_excluded = lab_tokens(hosp, coh)
+    tok = pd.concat(diagnosis_tokens(hosp, maps, coh, r) + labs + drug_tokens(hosp, coh)).drop_duplicates()
+    tok = tok.merge(coh[['subject_id', 'split']], on='subject_id')
+
+    with open(f'{out}/vocab.json') as f:
+        vocab = json.load(f)
+    counts = tok[tok.split == 'train'].groupby('token').size()
+    expected = sorted(counts[counts >= args.min_count].index)
+    r.check('vocab = tokens in >= min_count train patients', expected == vocab,
+            f'missing={len(set(expected) - set(vocab))} extra={len(set(vocab) - set(expected))}')
+    r.check('no excluded lab item in vocab',
+            not any(t.startswith('lab:') and int(t[4:].split('_')[0]) in lab_excluded for t in vocab))
+    r.check('no leaf phecode in vocab', not any(t.startswith('phe:') and '.' in t for t in vocab))
+    r.check('no phecode >= 1000 in vocab', not any(t.startswith('phe:') and float(t[4:]) >= 1000 for t in vocab))
+    r.check('no dropped HFRS category in vocab', not any(t.startswith('hfrs:') and t[5:] in HFRS_DROPPED for t in vocab))
+
+    index = {t: i for i, t in enumerate(vocab)}
+    for split in SPLITS:
+        with open(f'{out}/{split}_csr.pkl', 'rb') as f:
+            x = pickle.load(f)[0].tocoo()
+        with open(f'{out}/{split}_ids.pkl', 'rb') as f:
+            row = {s: i for i, s in enumerate(pickle.load(f))}
+        t = tok[(tok.split == split) & tok.token.isin(index)]
+        mine = set(zip(t.subject_id.map(row), t.token.map(index)))
+        theirs = set(zip(x.row, x.col))
+        by_type = {}
+        for _, col in mine ^ theirs:
+            by_type[vocab[col].split(':')[0]] = by_type.get(vocab[col].split(':')[0], 0) + 1
+        r.check(f'{split}: matrix = independent tokens', mine == theirs, f'cells={len(theirs)} mismatched={by_type or 0}')
+
+    dis = set(duckdb.sql(f"SELECT DISTINCT hadm_id FROM '{out}/discharge_sections.parquet'").df().hadm_id)
+    r.check('every cohort admission has discharge sections', dis == set(coh.hadm_id))
+    rad = set(duckdb.sql(f"SELECT DISTINCT hadm_id FROM '{out}/radiology_sections.parquet'").df().hadm_id)
+    r.check('radiology sections only for cohort admissions', rad <= set(coh.hadm_id))
+    sections = {t: set(duckdb.sql(f"SELECT DISTINCT section FROM '{out}/{t}_sections.parquet'").df().section)
+                for t in ['discharge', 'radiology']}
+    r.check('radiology has examination section', 'examination' in sections['radiology'])
+    r.check('no preamble exported', all('preamble' not in s for s in sections.values()))
+
+    # Patient counts 1-9 must be suppressed; vocabulary sizes and audit settings are not patient counts
+    for name in ['summary.json', 'era_audit.json']:
+        path = f'{out}/{name}'
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            hits = [h for h in small_ints(json.load(f)) if not any(
+                k in h for k in ['vocab_by_type', 'criteria', '/tokens', '/flagged'])]
+        r.check(f'{name}: no unsuppressed counts 1-9', not hits, str(hits[:5]))
+    r.finish()
+
+
+if __name__ == '__main__':
+    main()
