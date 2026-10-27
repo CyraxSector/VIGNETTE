@@ -2,6 +2,7 @@
 Build the VIGNETTE ADRD cohort from MIMIC-IV 2.2 and MIMIC-IV-Note 2.2.
 """
 import argparse
+import hashlib
 import json
 import os
 import pickle
@@ -80,12 +81,18 @@ def build_cohort(con, hosp, min_age):
                (SELECT count(*) FROM adm a2 WHERE a2.subject_id = i.subject_id
                   AND a2.admittime < i.admittime) AS n_prior_admissions,
                coalesce(p.dod <= CAST(i.dischtime AS DATE) + INTERVAL 365 DAY, false) AS death_1y,
-               coalesce((SELECT min(a3.admittime) FROM adm a3 WHERE a3.subject_id = i.subject_id
+               i.hospital_expire_flag = 0 AND coalesce((SELECT min(a3.admittime) FROM adm a3 WHERE a3.subject_id = i.subject_id
                   AND a3.admittime > i.dischtime) <= i.dischtime + INTERVAL 30 DAY, false) AS readmit_30d
         FROM idx i JOIN pat p USING (subject_id) JOIN sub s USING (hadm_id)""")
     attrition = [('patients with an ADRD admission', con.execute("SELECT count(*) FROM cohort_all").fetchone()[0])]
     con.execute(f"CREATE TABLE cohort AS SELECT * FROM cohort_all WHERE age >= {min_age}")
     attrition.append((f'age >= {min_age} at index', con.execute("SELECT count(*) FROM cohort").fetchone()[0]))
+    # A few MIMIC records have a date of death before the index admission
+    con.execute("""
+        DELETE FROM cohort WHERE subject_id IN (
+            SELECT c.subject_id FROM cohort c JOIN pat p USING (subject_id)
+            WHERE p.dod < CAST(c.admittime AS DATE))""")
+    attrition.append(('date of death not before index admission', con.execute("SELECT count(*) FROM cohort").fetchone()[0]))
     return attrition
 
 
@@ -106,17 +113,17 @@ def load_notes(con, note_dir):
            OR (n.hadm_id IS NULL AND CAST(n.charttime AS TIMESTAMP) BETWEEN c.admittime AND c.dischtime)""")
 
 
+def subject_uniform(subject_id, seed):
+    # Per-patient value in [0, 1) so a patient's split does not depend on who else is in the cohort
+    digest = hashlib.sha256(f'{seed}:{int(subject_id)}'.encode()).digest()
+    return int.from_bytes(digest[:8], 'big') / 2 ** 64
+
+
 def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
     df = con.execute("SELECT subject_id, anchor_year_group FROM cohort ORDER BY subject_id").df()
-    rng = np.random.default_rng(seed)
-    split = np.where(df.anchor_year_group.isin(temporal_groups), 'temporal_test', '')
-    dev = np.flatnonzero(split == '')
-    dev = dev[rng.permutation(len(dev))]
-    n_val, n_test = int(len(dev) * val_frac), int(len(dev) * test_frac)
-    split[dev[:n_val]] = 'validation'
-    split[dev[n_val:n_val + n_test]] = 'test'
-    split[dev[n_val + n_test:]] = 'train'
-    df['split'] = split
+    u = np.array([subject_uniform(s, seed) for s in df.subject_id])
+    split = np.select([u < val_frac, u < val_frac + test_frac], ['validation', 'test'], 'train')
+    df['split'] = np.where(df.anchor_year_group.isin(temporal_groups), 'temporal_test', split)
     con.register('split_df', df[['subject_id', 'split']])
     con.execute("CREATE TABLE splits AS SELECT * FROM split_df")
     con.execute("CREATE OR REPLACE TABLE cohort AS SELECT c.*, s.split FROM cohort c JOIN splits s USING (subject_id)")

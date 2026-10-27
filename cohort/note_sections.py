@@ -27,6 +27,7 @@ DISCHARGE_SECTIONS = {
 }
 
 RADIOLOGY_SECTIONS = {
+    'examination': ['examination', 'exam', 'type of examination'],
     'indication': ['indication', 'clinical indication', 'history', 'clinical history'],
     'technique': ['technique'],
     'comparison': ['comparison', 'comparisons'],
