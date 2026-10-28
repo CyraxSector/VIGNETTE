@@ -23,7 +23,11 @@ Planned model: graph attention over code and note-concept nodes, self-attention 
 | `utils.py` | Train/evaluate steps, dataset, collate function, device selection |
 | `cohort/build_cohort.py` | Builds the ADRD cohort, splits, feature matrices and note sections |
 | `cohort/adrd_codes.py` | ICD-9 / ICD-10 ADRD code definitions and subtypes |
+| `cohort/frailty_codes.py` | Frailty (HFRS) and goals-of-care diagnosis tokens |
 | `cohort/note_sections.py` | Section splitting for discharge and radiology notes |
+| `cohort/rxnorm_ndc_map.py` | Builds the NDC → RxNorm ingredient table from an RxNorm release |
+| `cohort/era_audit.py` | Compares token prevalence between ICD-9 and ICD-10 era admissions |
+| `cohort/verify_cohort.py`, `cohort/verify_features.py` | Independent re-derivation of the cohort and feature outputs |
 | `data/mimic/preprocess_mimic.py` | Original NYU MIMIC-III preprocessing, kept for reference |
 
 ## Setup
@@ -47,7 +51,12 @@ VIGNETTE uses two credentialed PhysioNet datasets:
 
 Version 2.2 of both is used so that structured data and notes cover the same admissions. Access requires PhysioNet credentialing and signing the data use agreements. **Process the data locally only:** do not send row-level data or note text to external services, including online LLM tools, and never commit data or derived files to this repository.
 
-Diagnosis harmonization uses the [Phecode map v1.2 (ICD-9 and ICD-10-CM)](https://phewascatalog.org/phecodes).
+Code maps (public, but download them yourself):
+
+- [Phecode map v1.2 (ICD-9 and ICD-10-CM)](https://phewascatalog.org/phecodes) (Wu et al., 2019) for diagnoses.
+- Hospital Frailty Risk Score codes, Table A2 of the appendix to Gilbert et al., *Lancet* 2018, saved as `hfrs_gilbert2018_tableA2.csv` (columns `icd10_category`, `description`, `points`).
+- [CMS](https://www.cms.gov/medicare/coding-billing/icd-10-codes) 2018 ICD-10-CM General Equivalence Mappings (`2018_I9gem.txt`, `2018_I10gem.txt`) to bring ICD-9 codes onto the HFRS and goals-of-care lists.
+- [RxNorm Full release](https://www.nlm.nih.gov/research/umls/rxnorm/docs/rxnormfiles.html) (requires a UMLS licence; we use the 2026-10-05 release) for drug ingredients.
 
 Expected layout (the defaults; every path can be changed on the command line):
 
@@ -55,14 +64,20 @@ Expected layout (the defaults; every path can be changed on the command line):
 ~/data/mimic/
 ├── mimic-iv/2.2/hosp/*.csv.gz
 ├── mimic-iv-note/2.2/note/*.csv.gz
-├── maps/Phecode_map_v1_2_icd9_icd10cm.csv
-└── derived/vignette/          # outputs of build_cohort.py
+├── maps/
+│   ├── Phecode_map_v1_2_icd9_icd10cm.csv
+│   ├── hfrs_gilbert2018_tableA2.csv
+│   ├── gems/2018_I9gem.txt, 2018_I10gem.txt
+│   ├── rxnorm/rrf/RXNCONSO.RRF, RXNREL.RRF, RXNSAT.RRF
+│   └── rxnorm_ndc_ingredients.csv   # output of rxnorm_ndc_map.py
+└── derived/vignette/                # outputs of build_cohort.py
 ```
 
 ## Building the cohort
 
 ```
 cd cohort
+python rxnorm_ndc_map.py      # once per RxNorm release
 python build_cohort.py --out_dir ~/data/mimic/derived/vignette
 ```
 
@@ -70,10 +85,16 @@ Default cohort definition:
 
 - Index admission: each patient's first admission with a dementia-specific ADRD diagnosis (see `adrd_codes.py`; delirium and MCI are not included).
 - Age 50 or older at the index admission.
+- No recorded date of death before the index admission.
 - The index admission has a discharge note (`--allow_missing_note` to drop this).
-- Features: Phecodes (`--dx_vocab icd` for raw ICD codes), first-24-hour labs binned by training-set z-score, and prescription drug names (`--no_labs`, `--no_meds`). Codes seen in fewer than 10 training patients are dropped (`--min_count`).
-- Splits: patients in `anchor_year_group` 2017–2019 form a held-out temporal test set (`--temporal_test_groups`); the rest are split randomly into train/validation/test (80/10/10).
-- Label: in-hospital death (`--label death_1y` or `readmit_30d` for alternatives).
+- Splits: patients in `anchor_year_group` 2017–2019 form a held-out temporal test set (`--temporal_test_groups`); the rest are split into train/validation/test (80/10/10) by a hash of `seed:subject_id`, so a patient keeps their split when the cohort definition changes.
+- Label: in-hospital death (`--label death_1y` or `readmit_30d` for alternatives). `readmit_30d` is false for in-hospital deaths.
+
+Features (codes seen in fewer than 10 training patients are dropped, `--min_count`):
+
+- **Diagnoses** (`--dx_vocab phecode`, default): ICD-9 and ICD-10 codes mapped to integer Phecodes. Leaf Phecodes are rolled up because they split some concepts differently across ICD versions, and ICD-10-only Phecodes (≥ 1000) are dropped. Codes without a Phecode are mapped to ICD-10 (ICD-9 through the GEMs) and kept if they are on the HFRS list (`hfrs:<category>`, dementia categories excluded, falls W00–W19 merged into `hfrs:falls`) or are do-not-resuscitate (`goc:dnr`) or palliative care (`goc:palliative`) codes. `--dx_vocab icd` uses raw ICD codes instead.
+- **Labs**: first-24-hour results binned by training-set z-score, excluding sample-quality indices and toxicology screens (`--no_labs`).
+- **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped (`--rx_vocab name` for raw drug names, `--no_meds`).
 
 Outputs in `--out_dir`:
 
@@ -84,7 +105,19 @@ Outputs in `--out_dir`:
 | `vocab.json` | Code vocabulary (column order of `x`) |
 | `cohort.parquet` | Index admissions with subtype flags, outcomes and split |
 | `discharge_sections.parquet`, `radiology_sections.parquet` | Notes split into sections |
-| `summary.json` | Aggregate statistics only: attrition, demographics, feature and note-section coverage (counts below 10 shown as `<10`) |
+| `summary.json` | Aggregate statistics only: attrition, demographics, feature, code-mapping and note-section coverage (counts below 10 shown as `<10`) |
+| `era_audit.json` | Output of `era_audit.py`: tokens whose prevalence differs between ICD-9 and ICD-10 era admissions (aggregates only) |
+
+## Checking the outputs
+
+```
+cd cohort
+python verify_cohort.py
+python verify_features.py
+python era_audit.py
+```
+
+The two verification scripts re-derive the cohort, outcomes, splits and every feature token independently with pandas and compare them with the build outputs; they exit with status 1 on any failure. They restate the cohort rules on purpose, so update them whenever a rule in `build_cohort.py` changes. All three take the same `--mimic_dir` and `--out_dir` as `build_cohort.py`.
 
 ## Training the VGNN baseline
 

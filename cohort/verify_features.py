@@ -66,11 +66,38 @@ def lab_tokens(hosp, coh):
     return [pd.DataFrame({'subject_id': lab.subject_id, 'token': 'lab:' + lab.itemid.astype(str) + '_' + label})], excluded
 
 
-def drug_tokens(hosp, coh):
-    rx = read(f'{hosp}/prescriptions.csv.gz', 'hadm_id, drug',
+def drug_tokens(hosp, coh, rx_map):
+    rx = read(f'{hosp}/prescriptions.csv.gz', 'hadm_id, drug, drug_type, ndc',
               f"WHERE CAST(hadm_id AS BIGINT) IN ({','.join(map(str, coh.hadm_id))}) AND drug IS NOT NULL")
-    return [pd.DataFrame({'subject_id': rx.hadm_id.astype(int).map(coh.set_index('hadm_id').subject_id),
-                          'token': 'rx:' + rx.drug.str.strip(' ').str.lower()})]
+    rx = rx[rx.drug_type.fillna('') != 'BASE']
+    rx = rx.assign(subject_id=rx.hadm_id.astype(int).map(coh.set_index('hadm_id').subject_id),
+                   drug=rx.drug.str.strip(' ').str.lower())
+    rx = rx.merge(pd.read_csv(rx_map, dtype=str)[['ndc', 'ingredients']], on='ndc', how='left')
+    # Fallback: the most frequent ingredient set of the same drug name (ties broken alphabetically)
+    by_name = (rx.dropna(subset=['ingredients']).groupby(['drug', 'ingredients']).size().rename('n').reset_index()
+               .sort_values(['drug', 'n', 'ingredients'], ascending=[True, False, True]).drop_duplicates('drug')
+               .set_index('drug').ingredients)
+    ing = rx.ingredients.fillna(rx.drug.map(by_name)).dropna()
+    rows = [(s, 'rx:' + i) for s, v in zip(rx.subject_id[ing.index], ing) for i in v.split(';')]
+    return [pd.DataFrame(rows, columns=['subject_id', 'token'])]
+
+
+def check_rx_map(rx_map, rrf_dir, r):
+    # Independent of the relation walk: RxNorm's own product name should contain each mapped ingredient
+    rd = lambda f, n: duckdb.sql(f"""SELECT * FROM read_csv('{rrf_dir}/{f}', delim='|', header=false, quote='', escape='',
+        all_varchar=true, null_padding=true)""").df().iloc[:, :n]
+    sat = rd('RXNSAT.RRF', 11)
+    sat = sat[(sat.iloc[:, 8] == 'NDC') & (sat.iloc[:, 9] == 'RXNORM')].iloc[:, [0, 10]]
+    sat.columns = ['rxcui', 'ndc']
+    con = rd('RXNCONSO.RRF', 15)
+    con = con[(con.iloc[:, 11] == 'RXNORM') & con.iloc[:, 12].isin(['SCD', 'SBD'])].iloc[:, [0, 14]]
+    con.columns = ['rxcui', 'name']
+    m = pd.read_csv(rx_map, dtype=str).merge(sat, on='ndc').merge(con, on='rxcui').drop_duplicates('ndc')
+    # RxNorm ingredients use the anion name (valproate) where products often use the acid (valproic acid)
+    named = lambda i, n: i in n or (i.endswith('ate') and i[:-3] + 'ic acid' in n)
+    ok = [all(named(i, n.lower()) for i in ing.split(';')) for ing, n in zip(m.ingredients, m.name)]
+    r.check('rx map: ingredients appear in RxNorm product name', np.mean(ok) >= 0.99,
+            f'{np.mean(ok):.2%} of {len(m)} NDCs with an SCD/SBD name')
 
 
 def small_ints(o, path=''):
@@ -89,6 +116,8 @@ def main():
     parser.add_argument('--phecode_map', type=str, default=f'{home}/maps/Phecode_map_v1_2_icd9_icd10cm.csv')
     parser.add_argument('--hfrs_table', type=str, default=f'{home}/maps/hfrs_gilbert2018_tableA2.csv')
     parser.add_argument('--gem_dir', type=str, default=f'{home}/maps/gems')
+    parser.add_argument('--rx_map', type=str, default=f'{home}/maps/rxnorm_ndc_ingredients.csv')
+    parser.add_argument('--rrf_dir', type=str, default=f'{home}/maps/rxnorm/rrf')
     parser.add_argument('--min_count', type=int, default=10)
     args = parser.parse_args()
     hosp, out = os.path.join(args.mimic_dir, 'hosp'), args.out_dir
@@ -97,7 +126,8 @@ def main():
 
     coh = duckdb.sql(f"SELECT subject_id, hadm_id, admittime, split FROM '{out}/cohort.parquet'").df()
     labs, lab_excluded = lab_tokens(hosp, coh)
-    tok = pd.concat(diagnosis_tokens(hosp, maps, coh, r) + labs + drug_tokens(hosp, coh)).drop_duplicates()
+    check_rx_map(args.rx_map, args.rrf_dir, r)
+    tok = pd.concat(diagnosis_tokens(hosp, maps, coh, r) + labs + drug_tokens(hosp, coh, args.rx_map)).drop_duplicates()
     tok = tok.merge(coh[['subject_id', 'split']], on='subject_id')
 
     with open(f'{out}/vocab.json') as f:

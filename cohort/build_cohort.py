@@ -153,7 +153,7 @@ def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
     con.execute("CREATE OR REPLACE TABLE cohort AS SELECT c.*, s.split FROM cohort c JOIN splits s USING (subject_id)")
 
 
-def build_tokens(con, hosp, dx_vocab, use_labs, use_meds):
+def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
     if dx_vocab == 'phecode':
         # Integer phecodes: the leaf level often splits one concept differently for ICD-9 and ICD-10
         parts = ["""SELECT DISTINCT c.subject_id, 'phe:' || split_part(m.phecode, '.', 1) AS token
@@ -186,12 +186,36 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds):
                     SELECT itemid, avg(valuenum) mu, stddev_samp(valuenum) sd FROM labs
                     WHERE split = 'train' GROUP BY itemid HAVING stddev_samp(valuenum) > 0
                  ) s USING (itemid)) l""")
-    if use_meds:
+    if use_meds and rx_vocab == 'name':
         parts.append(f"""
             SELECT DISTINCT c.subject_id, 'rx:' || lower(trim(p.drug)) AS token
             FROM {src(hosp + '/prescriptions.csv.gz')} p
             JOIN cohort c ON CAST(p.hadm_id AS BIGINT) = c.hadm_id
             WHERE p.drug IS NOT NULL""")
+    elif use_meds:
+        # RxNorm ingredients via NDC; base solutions of IV mixtures are dropped
+        con.execute(f"CREATE TABLE rx_map AS SELECT * FROM read_csv('{rx_map}', header=true, all_varchar=true)")
+        con.execute(f"""
+            CREATE TABLE rx AS
+            SELECT c.subject_id, lower(trim(p.drug)) AS drug, m.ingredients
+            FROM {src(hosp + '/prescriptions.csv.gz')} p
+            JOIN cohort c ON CAST(p.hadm_id AS BIGINT) = c.hadm_id
+            LEFT JOIN rx_map m ON m.ndc = p.ndc
+            WHERE p.drug IS NOT NULL AND coalesce(p.drug_type, '') <> 'BASE'""")
+        # Rows without a mapped NDC take the most common ingredients of the same drug name
+        con.execute("""
+            CREATE TABLE rx_by_name AS
+            SELECT drug, ingredients FROM (SELECT drug, ingredients, count(*) n FROM rx
+                                           WHERE ingredients IS NOT NULL GROUP BY 1, 2)
+            QUALIFY row_number() OVER (PARTITION BY drug ORDER BY n DESC, ingredients) = 1""")
+        con.execute("""
+            CREATE OR REPLACE TABLE rx AS
+            SELECT rx.subject_id, rx.drug, coalesce(rx.ingredients, b.ingredients) AS ingredients,
+                   CASE WHEN rx.ingredients IS NOT NULL THEN 'ndc' WHEN b.ingredients IS NOT NULL THEN 'name' END AS via
+            FROM rx LEFT JOIN rx_by_name b USING (drug)""")
+        parts.append("""
+            SELECT DISTINCT subject_id, 'rx:' || unnest(string_split(ingredients, ';')) AS token
+            FROM rx WHERE ingredients IS NOT NULL""")
     con.execute("CREATE TABLE tokens AS " + '\nUNION\n'.join(parts))
 
 
@@ -278,6 +302,10 @@ def main():
     parser.add_argument('--gem_dir', type=str, default=f'{home}/maps/gems', help='CMS 2018 ICD-10-CM GEMs')
     parser.add_argument('--no_labs', action='store_true', help='skip first-24h lab features')
     parser.add_argument('--no_meds', action='store_true', help='skip prescription features')
+    parser.add_argument('--rx_vocab', type=str, default='ingredient', choices=['ingredient', 'name'],
+                        help='ingredient maps NDCs to RxNorm ingredients; name keeps raw drug names')
+    parser.add_argument('--rx_map', type=str, default=f'{home}/maps/rxnorm_ndc_ingredients.csv',
+                        help='NDC -> ingredient table from rxnorm_ndc_map.py')
     parser.add_argument('--min_count', type=int, default=10, help='minimum training patients per code')
     parser.add_argument('--temporal_test_groups', type=str, default='2017 - 2019',
                         help='comma-separated anchor_year_group values held out for temporal replication')
@@ -305,8 +333,13 @@ def main():
     if args.dx_vocab == 'phecode':
         load_phecodes(con, args.phecode_map)
         load_context_rules(con, args.hfrs_table, args.gem_dir)
-    build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds)
+    build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds, args.rx_vocab, args.rx_map)
     summary = {'attrition': [(step, small(n)) for step, n in attrition], 'cohort': summarize(con)}
+    if not args.no_meds and args.rx_vocab == 'ingredient':
+        n_rx, by_ndc, by_name = con.execute("""
+            SELECT count(*), count(*) FILTER (WHERE via = 'ndc'), count(*) FILTER (WHERE via = 'name') FROM rx""").fetchone()
+        summary['rx_row_coverage'] = {'via_ndc': round(by_ndc / n_rx, 4), 'via_drug_name': round(by_name / n_rx, 4),
+                                      'unmapped': round(1 - (by_ndc + by_name) / n_rx, 4)}
     if args.dx_vocab == 'phecode':
         summary['dx_row_coverage'] = {f'icd{v}': {'phecode': round(p / n, 4), 'context_only': round(x / n, 4)}
                                       for v, n, p, x in con.execute("""
