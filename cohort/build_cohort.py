@@ -21,6 +21,8 @@ LAB_BINS = [-10, -3, -1, -0.5, 0.5, 1, 3, 10]
 LAB_EXCLUDE = [50934, 50947, 51678, 51732, 51733, 51734, 51735, 51736, 51737,
                52004, 52005, 52006, 52007, 52008, 52009, 52010, 52011, 52012, 52020]
 SPLITS = ['train', 'validation', 'test', 'temporal_test']
+# Ingredient prefix -> token; insulin types mostly reflect the formulary
+RX_GROUPS = {'insulin': 'insulin'}
 
 
 def small(n, k=10):
@@ -213,9 +215,10 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
             SELECT rx.subject_id, rx.drug, coalesce(rx.ingredients, b.ingredients) AS ingredients,
                    CASE WHEN rx.ingredients IS NOT NULL THEN 'ndc' WHEN b.ingredients IS NOT NULL THEN 'name' END AS via
             FROM rx LEFT JOIN rx_by_name b USING (drug)""")
-        parts.append("""
-            SELECT DISTINCT subject_id, 'rx:' || unnest(string_split(ingredients, ';')) AS token
-            FROM rx WHERE ingredients IS NOT NULL""")
+        groups = ' '.join(f"WHEN starts_with(i, '{p}') THEN '{g}'" for p, g in RX_GROUPS.items())
+        parts.append(f"""
+            SELECT DISTINCT subject_id, 'rx:' || CASE {groups} ELSE i END AS token
+            FROM (SELECT subject_id, unnest(string_split(ingredients, ';')) AS i FROM rx WHERE ingredients IS NOT NULL)""")
     con.execute("CREATE TABLE tokens AS " + '\nUNION\n'.join(parts))
 
 
@@ -223,9 +226,17 @@ def export_features(con, out_dir, min_count, label):
     vocab = [t for t, in con.execute(f"""
         SELECT token FROM tokens JOIN splits USING (subject_id) WHERE split = 'train'
         GROUP BY token HAVING count(*) >= {min_count} ORDER BY token""").fetchall()]
-    index = {t: i for i, t in enumerate(vocab)}
     tokens = con.execute("SELECT subject_id, token FROM tokens").df()
-    tokens = tokens[tokens.token.isin(index)]
+    tokens = tokens[tokens.token.isin(vocab)]
+    # Tokens present in exactly the same training patients cannot be told apart; merge them to one
+    train_ids = con.execute("SELECT subject_id FROM splits WHERE split = 'train'").df().subject_id
+    patients = tokens[tokens.subject_id.isin(train_ids)].groupby('token').subject_id.agg(lambda s: tuple(sorted(s)))
+    groups = {g[0] + f'+{len(g) - 1}': g for g in patients.reset_index().groupby('subject_id').token.agg(sorted)
+              if len(g) > 1}
+    rename = {t: name for name, g in groups.items() for t in g}
+    tokens = tokens.assign(token=tokens.token.map(lambda t: rename.get(t, t))).drop_duplicates()
+    vocab = sorted({rename.get(t, t) for t in vocab})
+    index = {t: i for i, t in enumerate(vocab)}
     stats = {}
     for split in SPLITS:
         pts = con.execute(f"SELECT subject_id, {label} FROM cohort WHERE split = '{split}' ORDER BY subject_id").df()
@@ -247,10 +258,13 @@ def export_features(con, out_dir, min_count, label):
                         'patients_without_codes': small((n_codes == 0).sum())}
     with open(os.path.join(out_dir, 'vocab.json'), 'w') as f:
         json.dump(vocab, f)
+    with open(os.path.join(out_dir, 'vocab_groups.json'), 'w') as f:
+        json.dump(groups, f, indent=2)
     by_type = {}
     for t in vocab:
         by_type[t.split(':')[0]] = by_type.get(t.split(':')[0], 0) + 1
-    return {'vocab_size': len(vocab), 'vocab_by_type': by_type, 'splits': stats}
+    return {'vocab_size': len(vocab), 'vocab_by_type': by_type,
+            'merged_tokens': {'groups': len(groups), 'tokens': len(rename)}, 'splits': stats}
 
 
 def export_notes(con, out_dir):

@@ -94,7 +94,7 @@ Features (codes seen in fewer than 10 training patients are dropped, `--min_coun
 
 - **Diagnoses** (`--dx_vocab phecode`, default): ICD-9 and ICD-10 codes mapped to integer Phecodes. Leaf Phecodes are rolled up because they split some concepts differently across ICD versions, and ICD-10-only Phecodes (≥ 1000) are dropped. Codes without a Phecode are mapped to ICD-10 (ICD-9 through the GEMs) and kept if they are on the HFRS list (`hfrs:<category>`, dementia categories excluded, falls W00–W19 merged into `hfrs:falls`) or are do-not-resuscitate (`goc:dnr`) or palliative care (`goc:palliative`) codes. `--dx_vocab icd` uses raw ICD codes instead.
 - **Labs**: first-24-hour results binned by training-set z-score, excluding sample-quality indices and toxicology screens (`--no_labs`).
-- **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped (`--rx_vocab name` for raw drug names, `--no_meds`).
+- **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped. All insulin types become one `rx:insulin` token (`--rx_vocab name` for raw drug names, `--no_meds`).
 
 Outputs in `--out_dir`:
 
@@ -103,6 +103,7 @@ Outputs in `--out_dir`:
 | `{split}_csr.pkl` | `(x, y)`: sparse patient-by-code matrix and labels |
 | `{split}_ids.pkl` | `subject_id` for each row |
 | `vocab.json` | Code vocabulary (column order of `x`) |
+| `vocab_groups.json` | Members of each merged token |
 | `cohort.parquet` | Index admissions with subtype flags, outcomes and split |
 | `discharge_sections.parquet`, `radiology_sections.parquet` | Notes split into sections |
 | `summary.json` | Aggregate statistics only: attrition, demographics, feature, code-mapping and note-section coverage (counts below 10 shown as `<10`) |

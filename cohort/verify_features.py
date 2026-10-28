@@ -78,7 +78,8 @@ def drug_tokens(hosp, coh, rx_map):
                .sort_values(['drug', 'n', 'ingredients'], ascending=[True, False, True]).drop_duplicates('drug')
                .set_index('drug').ingredients)
     ing = rx.ingredients.fillna(rx.drug.map(by_name)).dropna()
-    rows = [(s, 'rx:' + i) for s, v in zip(rx.subject_id[ing.index], ing) for i in v.split(';')]
+    rows = [(s, 'rx:' + ('insulin' if i.startswith('insulin') else i))
+            for s, v in zip(rx.subject_id[ing.index], ing) for i in v.split(';')]
     return [pd.DataFrame(rows, columns=['subject_id', 'token'])]
 
 
@@ -132,20 +133,38 @@ def main():
 
     with open(f'{out}/vocab.json') as f:
         vocab = json.load(f)
-    counts = tok[tok.split == 'train'].groupby('token').size()
-    expected = sorted(counts[counts >= args.min_count].index)
-    r.check('vocab = tokens in >= min_count train patients', expected == vocab,
+    with open(f'{out}/vocab_groups.json') as f:
+        groups = json.load(f)
+    train = tok[tok.split == 'train']
+    counts = train.groupby('token').size()
+    kept = set(counts[counts >= args.min_count].index)
+    # Merge tokens with identical training patients, keyed by the frozen patient set
+    by_set = {}
+    for t, s in train[train.token.isin(kept)].groupby('token').subject_id:
+        by_set.setdefault(frozenset(s), []).append(t)
+    merged = {min(g) + f'+{len(g) - 1}': sorted(g) for g in by_set.values() if len(g) > 1}
+    rename = {t: name for name, g in merged.items() for t in g}
+    expected = sorted({rename.get(t, t) for t in kept})
+    r.check('vocab = merged tokens in >= min_count train patients', expected == vocab,
             f'missing={len(set(expected) - set(vocab))} extra={len(set(vocab) - set(expected))}')
+    r.check('vocab_groups.json = identical-patient groups', merged == groups, f'groups={len(groups)}')
+    tok = tok.assign(token=tok.token.map(lambda t: rename.get(t, t))).drop_duplicates()
+    members = [m for t in vocab for m in groups.get(t, [t])]
     r.check('no excluded lab item in vocab',
-            not any(t.startswith('lab:') and int(t[4:].split('_')[0]) in lab_excluded for t in vocab))
-    r.check('no leaf phecode in vocab', not any(t.startswith('phe:') and '.' in t for t in vocab))
-    r.check('no phecode >= 1000 in vocab', not any(t.startswith('phe:') and float(t[4:]) >= 1000 for t in vocab))
-    r.check('no dropped HFRS category in vocab', not any(t.startswith('hfrs:') and t[5:] in HFRS_DROPPED for t in vocab))
+            not any(t.startswith('lab:') and int(t[4:].split('_')[0]) in lab_excluded for t in members))
+    r.check('no leaf phecode in vocab', not any(t.startswith('phe:') and '.' in t for t in members))
+    r.check('no phecode >= 1000 in vocab', not any(t.startswith('phe:') and float(t[4:]) >= 1000 for t in members))
+    r.check('no dropped HFRS category in vocab', not any(t.startswith('hfrs:') and t[5:] in HFRS_DROPPED for t in members))
+    r.check('one insulin token', [t for t in members if t.startswith('rx:insulin')] == ['rx:insulin'])
 
     index = {t: i for i, t in enumerate(vocab)}
     for split in SPLITS:
         with open(f'{out}/{split}_csr.pkl', 'rb') as f:
             x = pickle.load(f)[0].tocoo()
+        if split == 'train':
+            cols = x.tocsc()
+            sets = {tuple(cols.indices[cols.indptr[j]:cols.indptr[j + 1]]) for j in range(cols.shape[1])}
+            r.check('train: no two columns identical', len(sets) == cols.shape[1])
         with open(f'{out}/{split}_ids.pkl', 'rb') as f:
             row = {s: i for i, s in enumerate(pickle.load(f))}
         t = tok[(tok.split == split) & tok.token.isin(index)]
@@ -172,7 +191,7 @@ def main():
             continue
         with open(path) as f:
             hits = [h for h in small_ints(json.load(f)) if not any(
-                k in h for k in ['vocab_by_type', 'criteria', '/tokens', '/flagged'])]
+                k in h for k in ['vocab_by_type', 'merged_tokens', 'criteria', '/tokens', '/flagged'])]
         r.check(f'{name}: no unsuppressed counts 1-9', not hits, str(hits[:5]))
     r.finish()
 
