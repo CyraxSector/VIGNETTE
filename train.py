@@ -5,7 +5,9 @@ import torch.nn as nn
 from torch import optim
 from torch.utils.data import DataLoader
 from collections import Counter
+import json
 import pickle
+from sklearn.metrics import roc_auc_score
 from tqdm import tqdm
 from datetime import datetime
 from model import VariationalGNN
@@ -26,6 +28,7 @@ def main():
     parser.add_argument('--reg', type=str, default="True", help='regularization')
     parser.add_argument('--lbd', type=float, default=1.0, help='regularization')
     parser.add_argument('--mask_rate', type=float, default=0.1, help='fraction of observed codes dropped per patient during training')
+    parser.add_argument('--epochs', type=int, default=50, help='number of epochs')
 
     args = parser.parse_args()
     result_path = args.result_path
@@ -39,8 +42,7 @@ def main():
     dropout = args.dropout
     alpha = 0.1
     BATCH_SIZE = args.batch_size
-    number_of_epochs = 50
-    eval_freq = 1000
+    number_of_epochs = args.epochs
 
     # Load data
     train_x, train_y = pickle.load(open(data_path + 'train_csr.pkl', 'rb'))
@@ -53,8 +55,7 @@ def main():
     # Create result root
     s = datetime.now().strftime('%Y%m%d%H%M%S')
     result_root = '%s/lr_%s-input_%s-output_%s-dropout_%s'%(result_path, lr, in_feature, out_feature, dropout)
-    if not os.path.exists(result_root):
-        os.mkdir(result_root)
+    os.makedirs(result_root, exist_ok=True)
     for handler in logging.root.handlers[:]:
         logging.root.removeHandler(handler)
     logging.basicConfig(filename='%s/train.log' % result_root, format='%(asctime)s %(message)s', level=logging.INFO)
@@ -74,6 +75,7 @@ def main():
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=0.5)
 
     # Train models
+    best_auprc, best_epoch = -1, -1
     for epoch in range(number_of_epochs):
         print("Learning rate:{}".format(optimizer.param_groups[0]['lr']))
         ratio = Counter(train_y)
@@ -87,18 +89,36 @@ def main():
         for idx, batch_data in enumerate(t):
             loss, kld, bce = train(batch_data, model, optimizer, criterion, args.lbd, 5)
             total_loss += np.array([loss, bce, kld])
-            if idx % eval_freq == 0 and idx > 0:
-                torch.save(model.state_dict(), "{}/parameter{}_{}".format(result_root, epoch, idx))
-                val_auprc, _ = evaluate(model, val_loader, len(val_y))
-                logging.info('epoch:%d AUPRC:%f; loss: %.4f, bce: %.4f, kld: %.4f' %
-                             (epoch + 1, val_auprc, total_loss[0]/idx, total_loss[1]/idx, total_loss[2]/idx))
-                print('epoch:%d AUPRC:%f; loss: %.4f, bce: %.4f, kld: %.4f' %
-                      (epoch + 1, val_auprc, total_loss[0]/idx, total_loss[1]/idx, total_loss[2]/idx))
             if idx % 50 == 0 and idx > 0:
                 t.set_description('[epoch:%d] loss: %.4f, bce: %.4f, kld: %.4f' %
                                   (epoch + 1, total_loss[0]/idx, total_loss[1]/idx, total_loss[2]/idx))
                 t.refresh()
         scheduler.step()
+        n = len(train_loader)
+        val_auprc, (_, val_prob, val_true) = evaluate(model, val_loader, len(val_y))
+        msg = 'epoch:%d AUPRC:%f AUROC:%f; loss: %.4f, bce: %.4f, kld: %.4f' % (
+            epoch + 1, val_auprc, roc_auc_score(val_true, val_prob), total_loss[0]/n, total_loss[1]/n, total_loss[2]/n)
+        logging.info(msg)
+        print(msg)
+        if val_auprc > best_auprc:
+            best_auprc, best_epoch = val_auprc, epoch + 1
+            torch.save(model.state_dict(), '%s/best_model' % result_root)
+
+    # Score the best checkpoint on the held-out splits
+    model.load_state_dict(torch.load('%s/best_model' % result_root, map_location=device))
+    results = {'best_epoch': best_epoch}
+    for split in ['validation', 'test', 'temporal_test']:
+        if not os.path.exists(data_path + split + '_csr.pkl'):
+            continue
+        x, y = pickle.load(open(data_path + split + '_csr.pkl', 'rb'))
+        loader = DataLoader(dataset=EHRData(x, y), batch_size=BATCH_SIZE, collate_fn=collate_fn, shuffle=False)
+        auprc, (_, prob, true) = evaluate(model, loader, len(y))
+        results[split] = {'n': int(len(y)), 'positive_rate': float(np.mean(y)),
+                          'auprc': float(auprc), 'auroc': float(roc_auc_score(true, prob))}
+    logging.info(json.dumps(results))
+    print(json.dumps(results, indent=2))
+    with open('%s/results.json' % result_root, 'w') as f:
+        json.dump(results, f, indent=2)
 
 
 if __name__ == '__main__':
