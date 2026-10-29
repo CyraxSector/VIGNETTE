@@ -60,26 +60,31 @@ def diagnosis_tokens(hosp, maps, coh, r):
     return tokens
 
 
-def lab_tokens(hosp, coh):
-    # Exclusions derived from the public lab dictionary labels, not copied from build_cohort.py
+def lab_tokens(hosp, coh, abnormal_only=False):
+    # Exclusions derived from the public lab dictionary labels.
     excluded = set(duckdb.sql(f"""SELECT itemid FROM read_csv('{hosp}/d_labitems.csv.gz', header=true)
         WHERE regexp_matches(label, '^(STX|UTX)[0-9]+$') OR label IN ('H', 'I', 'L')""").df().itemid.astype(int))
-    lab = read(f'{hosp}/labevents.csv.gz', 'hadm_id, itemid, charttime, valuenum',
+    lab = read(f'{hosp}/labevents.csv.gz', 'hadm_id, itemid, charttime, valuenum, flag',
                f"WHERE CAST(hadm_id AS BIGINT) IN ({','.join(map(str, coh.hadm_id))}) AND valuenum IS NOT NULL AND valuenum <> ''")
     lab = lab.assign(hadm_id=lab.hadm_id.astype(int), itemid=lab.itemid.astype(int), x=lab.valuenum.astype(float),
                      t=pd.to_datetime(lab.charttime)).merge(coh, on='hadm_id')
     lab = lab[(lab.t < pd.to_datetime(lab.admittime) + pd.Timedelta(days=1)) & ~lab.itemid.isin(excluded)]
     stats = lab[lab.split == 'train'].groupby('itemid').x.agg(['mean', 'std'])
     lab = lab.merge(stats[stats['std'] > 0], left_on='itemid', right_index=True)
+    if abnormal_only:
+        lab = lab[lab.flag.notna()]
     z = (lab.x - lab['mean']) / lab['std']
     label = np.select([z < b for b in LAB_BINS], [f'({b})' for b in LAB_BINS], '(>10)')
     return [pd.DataFrame({'subject_id': lab.subject_id, 'token': 'lab:' + lab.itemid.astype(str) + '_' + label})], excluded
 
 
-def drug_tokens(hosp, coh, rx_map):
-    rx = read(f'{hosp}/prescriptions.csv.gz', 'hadm_id, drug, drug_type, ndc',
+def drug_tokens(hosp, coh, rx_map, rx_hours=0):
+    rx = read(f'{hosp}/prescriptions.csv.gz', 'hadm_id, drug, drug_type, ndc, starttime',
               f"WHERE CAST(hadm_id AS BIGINT) IN ({','.join(map(str, coh.hadm_id))}) AND drug IS NOT NULL")
     rx = rx[rx.drug_type.fillna('') != 'BASE']
+    if rx_hours:
+        admit = pd.to_datetime(rx.hadm_id.astype(int).map(coh.set_index('hadm_id').admittime))
+        rx = rx[pd.to_datetime(rx.starttime) < admit + pd.Timedelta(hours=rx_hours)]
     rx = rx.assign(subject_id=rx.hadm_id.astype(int).map(coh.set_index('hadm_id').subject_id),
                    drug=rx.drug.str.strip(' ').str.lower())
     rx = rx.merge(pd.read_csv(rx_map, dtype=str)[['ndc', 'ingredients']], on='ndc', how='left')
@@ -131,15 +136,17 @@ def main():
     parser.add_argument('--rrf_dir', type=str, default=f'{home}/maps/rxnorm/rrf')
     parser.add_argument('--min_count', type=int, default=10)
     parser.add_argument('--max_prevalence', type=float, default=0.95)
+    parser.add_argument('--lab_tokens', type=str, default='all', choices=['all', 'abnormal'])
+    parser.add_argument('--rx_hours', type=int, default=0)
     args = parser.parse_args()
     hosp, out = os.path.join(args.mimic_dir, 'hosp'), args.out_dir
     maps = {'phecode': args.phecode_map, 'hfrs': args.hfrs_table, 'gems': args.gem_dir}
     r = Report()
 
     coh = duckdb.sql(f"SELECT subject_id, hadm_id, admittime, split FROM '{out}/cohort.parquet'").df()
-    labs, lab_excluded = lab_tokens(hosp, coh)
+    labs, lab_excluded = lab_tokens(hosp, coh, args.lab_tokens == 'abnormal')
     check_rx_map(args.rx_map, args.rrf_dir, r)
-    tok = pd.concat(diagnosis_tokens(hosp, maps, coh, r) + labs + drug_tokens(hosp, coh, args.rx_map)).drop_duplicates()
+    tok = pd.concat(diagnosis_tokens(hosp, maps, coh, r) + labs + drug_tokens(hosp, coh, args.rx_map, args.rx_hours)).drop_duplicates()
     tok = tok.merge(coh[['subject_id', 'split']], on='subject_id')
 
     with open(f'{out}/vocab.json') as f:

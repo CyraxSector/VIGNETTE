@@ -164,6 +164,45 @@ class Clusterer:
         return self.gmm.predict(self.pca.transform(z) if self.pca else z)
 
 
+class LatentClass:
+    # Latent class analysis: a mixture of independent Bernoullis on the binary token matrix, fitted by EM
+    def __init__(self, k, seed=0, n_init=10, max_iter=200, tol=1e-6):
+        self.k, self.seed, self.n_init, self.max_iter, self.tol = k, seed, n_init, max_iter, tol
+
+    def _log_joint(self, x):
+        return x @ np.log(self.p).T + (1 - x) @ np.log(1 - self.p).T + np.log(self.w)
+
+    def fit(self, x):
+        rng = np.random.default_rng(self.seed)
+        best = -np.inf
+        for _ in range(self.n_init):
+            resp = rng.dirichlet(np.ones(self.k), len(x))
+            prev = -np.inf
+            for _ in range(self.max_iter):
+                nk = resp.sum(0) + 1e-10
+                self.w, self.p = nk / len(x), np.clip((resp.T @ x) / nk[:, None], 1e-4, 1 - 1e-4)
+                lj = self._log_joint(x)
+                m = lj.max(1, keepdims=True)
+                ll = float((m.ravel() + np.log(np.exp(lj - m).sum(1))).sum())
+                resp = np.exp(lj - m)
+                resp /= resp.sum(1, keepdims=True)
+                if ll - prev < self.tol * abs(ll):
+                    break
+                prev = ll
+            if ll > best:
+                best, params = ll, (self.w.copy(), self.p.copy())
+        self.w, self.p = params
+        self.loglik = best
+        return self
+
+    def predict(self, x):
+        return self._log_joint(x).argmax(1)
+
+
+def make_clusterer(algo, k, seed=0):
+    return LatentClass(k, seed) if algo == 'lca' else Clusterer(k, seed)
+
+
 def jaccard_match(ref, other):
     # For each reference cluster, the best Jaccard overlap with any cluster of the other solution
     out = []
@@ -173,15 +212,15 @@ def jaccard_match(ref, other):
     return np.array(out)
 
 
-def bootstrap_one(z_train, z_val, k, b):
+def bootstrap_one(z_train, z_val, k, b, algo='gmm'):
     quiet_matmul()
     rng = np.random.default_rng(b)
     idx = rng.integers(0, len(z_train), len(z_train))
-    return Clusterer(k, seed=b).fit(z_train[idx]).predict(z_val)
+    return make_clusterer(algo, k, seed=b).fit(z_train[idx]).predict(z_val)
 
 
-def stability(z_train, z_val, k, ref_val, n_boot, n_jobs):
-    boots = Parallel(n_jobs=n_jobs)(delayed(bootstrap_one)(z_train, z_val, k, b + 1) for b in range(n_boot))
+def stability(z_train, z_val, k, ref_val, n_boot, n_jobs, algo='gmm'):
+    boots = Parallel(n_jobs=n_jobs)(delayed(bootstrap_one)(z_train, z_val, k, b + 1, algo) for b in range(n_boot))
     jac = np.array([jaccard_match(ref_val, b) for b in boots]).mean(0)
     return {'cluster_jaccard': [round(float(j), 3) for j in jac], 'median_jaccard': round(float(np.median(jac)), 3),
             'min_jaccard': round(float(jac.min()), 3),
@@ -189,15 +228,15 @@ def stability(z_train, z_val, k, ref_val, n_boot, n_jobs):
             'accepted': bool(jac.min() >= 0.6 and np.median(jac) >= 0.75)}
 
 
-def choose_k(z, n_boot, n_jobs):
+def choose_k(z, n_boot, n_jobs, algo='gmm'):
     rows = {}
     for k in K_RANGE:
-        model = Clusterer(k).fit(z['train'])
+        model = make_clusterer(algo, k).fit(z['train'])
         val = model.predict(z['validation'])
         shares = np.bincount(val, minlength=k) / len(val)
         row = {'admissible': bool(shares.min() >= MIN_SHARE), 'min_share': round(float(shares.min()), 3)}
         if row['admissible']:
-            row.update(stability(z['train'], z['validation'], k, val, n_boot, n_jobs))
+            row.update(stability(z['train'], z['validation'], k, val, n_boot, n_jobs, algo))
         rows[k] = row
         print(f'K={k}: {row.get("min_jaccard", "inadmissible")}', flush=True)
     ok = {k: r['min_jaccard'] for k, r in rows.items() if r['admissible']}
@@ -225,9 +264,9 @@ def profiles(x, labels, k):
     return np.vstack([np.asarray(x[labels == c].mean(0)).ravel() for c in range(k)])
 
 
-def replication(z, x, ref, k, split):
+def replication(z, x, ref, k, split, algo='gmm'):
     applied = ref['model'].predict(z[split])
-    rederived = Clusterer(k).fit(z[split]).predict(z[split])
+    rederived = make_clusterer(algo, k).fit(z[split]).predict(z[split])
     p_train, p_split = profiles(x['train'], ref['train'], k), profiles(x[split], rederived, k)
     rho = np.array([[spearmanr(a, b)[0] for b in p_split] for a in p_train])
     rows, cols = linear_sum_assignment(-rho)
@@ -422,7 +461,9 @@ def confounding(labels, x, coh_split, version):
 def main():
     home = os.path.expanduser('~/data/mimic')
     parser = argparse.ArgumentParser(description='VIGNETTE evaluation harness')
-    parser.add_argument('--method', type=str, required=True, help='parquet with subject_id and z_* or cluster')
+    parser.add_argument('--method', type=str, required=True, help="parquet with subject_id and z_* or cluster, or 'tokens'")
+    parser.add_argument('--clusterer', type=str, default='gmm', choices=['gmm', 'lca'],
+                        help='gmm on embeddings, or latent class analysis (use with --method tokens)')
     parser.add_argument('--seed_methods', type=str, nargs='*', default=[], help='same method trained with other seeds')
     parser.add_argument('--out_dir', type=str, default=f'{home}/derived/vignette')
     parser.add_argument('--mimic_dir', type=str, default=f'{home}/mimic-iv/2.2')
@@ -436,23 +477,26 @@ def main():
     coh, x, ids, vocab, groups = load_outputs(args.out_dir)
     coh = load_mimic(coh, hosp)
     names = token_labels(vocab, groups, args.maps, hosp)
-    kind, z = load_method(args.method, ids)
-    report = {'method': os.path.basename(args.method), 'kind': kind, 'n_boot': args.n_boot}
+    if args.method == 'tokens':
+        kind, z = 'embedding', {s: x[s].toarray() for s in SPLITS}
+    else:
+        kind, z = load_method(args.method, ids)
+    report = {'method': os.path.basename(args.method), 'clusterer': args.clusterer, 'kind': kind, 'n_boot': args.n_boot}
 
     if kind == 'embedding':
-        k, report['k_selection'] = choose_k(z, args.n_boot, args.n_jobs)
+        k, report['k_selection'] = choose_k(z, args.n_boot, args.n_jobs, args.clusterer)
         if k is None:
             report['error'] = 'no admissible K'
             json.dump(report, open(args.result, 'w'), indent=2)
             return
-        model = Clusterer(k).fit(z['train'])
+        model = make_clusterer(args.clusterer, k).fit(z['train'])
         labels = {s: model.predict(z[s]) for s in SPLITS}
         report['stability'] = report['k_selection'][k]
         if args.seed_methods:
             vals = [labels['validation']]
             for path in args.seed_methods:
                 _, zs = load_method(path, ids)
-                vals.append(Clusterer(k).fit(zs['train']).predict(zs['validation']))
+                vals.append(make_clusterer(args.clusterer, k).fit(zs['train']).predict(zs['validation']))
             aris = [adjusted_rand_score(a, b) for a, b in combinations(vals, 2)]
             report['seed_stability'] = {'n_seeds': len(vals), 'mean_ari': round(float(np.mean(aris)), 3),
                                         'range': [round(float(min(aris)), 3), round(float(max(aris)), 3)],
@@ -460,7 +504,7 @@ def main():
         ref = {'model': model, 'train': labels['train']}
         report['replication'] = {}
         for split in ['test', 'temporal_test']:
-            report['replication'][split], _ = replication(z, x, ref, k, split)
+            report['replication'][split], _ = replication(z, x, ref, k, split, args.clusterer)
     else:
         labels = z
         k = int(max(labels[s].max() for s in SPLITS)) + 1

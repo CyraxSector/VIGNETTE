@@ -155,7 +155,7 @@ def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
     con.execute("CREATE OR REPLACE TABLE cohort AS SELECT c.*, s.split FROM cohort c JOIN splits s USING (subject_id)")
 
 
-def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
+def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_tokens='all', rx_hours=0):
     if dx_vocab == 'phecode':
         # Integer phecodes: the leaf level often splits one concept differently for ICD-9 and ICD-10
         parts = ["""SELECT DISTINCT c.subject_id, 'phe:' || split_part(m.phecode, '.', 1) AS token
@@ -179,7 +179,8 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
     if use_labs:
         con.execute(f"""
             CREATE TABLE labs AS
-            SELECT c.subject_id, c.split, CAST(l.itemid AS INT) itemid, CAST(l.valuenum AS DOUBLE) valuenum
+            SELECT c.subject_id, c.split, CAST(l.itemid AS INT) itemid, CAST(l.valuenum AS DOUBLE) valuenum,
+                   l.flag IS NOT NULL AS abnormal
             FROM {src(hosp + '/labevents.csv.gz')} l
             JOIN cohort c ON CAST(l.hadm_id AS BIGINT) = c.hadm_id
             WHERE l.valuenum IS NOT NULL AND l.valuenum <> ''
@@ -192,13 +193,15 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
             FROM (SELECT l.*, (l.valuenum - s.mu) / s.sd AS z FROM labs l JOIN (
                     SELECT itemid, avg(valuenum) mu, stddev_samp(valuenum) sd FROM labs
                     WHERE split = 'train' GROUP BY itemid HAVING stddev_samp(valuenum) > 0
-                 ) s USING (itemid)) l""")
+                 ) s USING (itemid)) l
+            {"WHERE l.abnormal" if lab_tokens == 'abnormal' else ''}""")
     if use_meds and rx_vocab == 'name':
         parts.append(f"""
             SELECT DISTINCT c.subject_id, 'rx:' || lower(trim(p.drug)) AS token
             FROM {src(hosp + '/prescriptions.csv.gz')} p
             JOIN cohort c ON CAST(p.hadm_id AS BIGINT) = c.hadm_id
-            WHERE p.drug IS NOT NULL""")
+            WHERE p.drug IS NOT NULL
+            {f"AND CAST(p.starttime AS TIMESTAMP) < c.admittime + INTERVAL {rx_hours} HOUR" if rx_hours else ''}""")
     elif use_meds:
         # RxNorm ingredients via NDC; base solutions of IV mixtures are dropped
         con.execute(f"CREATE TABLE rx_map AS SELECT * FROM read_csv('{rx_map}', header=true, all_varchar=true)")
@@ -208,7 +211,8 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
             FROM {src(hosp + '/prescriptions.csv.gz')} p
             JOIN cohort c ON CAST(p.hadm_id AS BIGINT) = c.hadm_id
             LEFT JOIN rx_map m ON m.ndc = p.ndc
-            WHERE p.drug IS NOT NULL AND coalesce(p.drug_type, '') <> 'BASE'""")
+            WHERE p.drug IS NOT NULL AND coalesce(p.drug_type, '') <> 'BASE'
+            {f"AND CAST(p.starttime AS TIMESTAMP) < c.admittime + INTERVAL {rx_hours} HOUR" if rx_hours else ''}""")
         # Rows without a mapped NDC take the most common ingredients of the same drug name
         con.execute("""
             CREATE TABLE rx_by_name AS
@@ -324,7 +328,11 @@ def main():
                         help='HFRS ICD-10 categories (Gilbert et al. 2018, Table A2)')
     parser.add_argument('--gem_dir', type=str, default=f'{home}/maps/gems', help='CMS 2018 ICD-10-CM GEMs')
     parser.add_argument('--no_labs', action='store_true', help='skip first-24h lab features')
+    parser.add_argument('--lab_tokens', type=str, default='all', choices=['all', 'abnormal'],
+                        help='abnormal keeps only results outside the lab reference range (labevents.flag)')
     parser.add_argument('--no_meds', action='store_true', help='skip prescription features')
+    parser.add_argument('--rx_hours', type=int, default=0,
+                        help='keep prescriptions started before admission + this many hours (0 = whole stay)')
     parser.add_argument('--rx_vocab', type=str, default='ingredient', choices=['ingredient', 'name'],
                         help='ingredient maps NDCs to RxNorm ingredients; name keeps raw drug names')
     parser.add_argument('--rx_map', type=str, default=f'{home}/maps/rxnorm_ndc_ingredients.csv',
@@ -357,7 +365,7 @@ def main():
     if args.dx_vocab == 'phecode':
         load_phecodes(con, args.phecode_map)
         load_context_rules(con, args.hfrs_table, args.gem_dir)
-    build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds, args.rx_vocab, args.rx_map)
+    build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds, args.rx_vocab, args.rx_map, args.lab_tokens, args.rx_hours)
     summary = {'attrition': [(step, small(n)) for step, n in attrition], 'cohort': summarize(con)}
     if not args.no_meds and args.rx_vocab == 'ingredient':
         n_rx, by_ndc, by_name = con.execute("""
