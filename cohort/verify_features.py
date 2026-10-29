@@ -47,6 +47,16 @@ def diagnosis_tokens(hosp, maps, coh, r):
                        unmapped[unmapped.v == 9].merge(gem[['code', 't']], on='code')])
     ctx = [(s, tok) for s, t in zip(icd10.subject_id, icd10.t) for p, tok in rules if t.startswith(p)]
     tokens.append(pd.DataFrame(ctx, columns=['subject_id', 'token']))
+
+    # Delirium from the public ICD dictionary titles rather than a code pattern
+    d = read(f'{hosp}/d_icd_diagnoses.csv.gz', 'icd_version, icd_code, long_title')
+    title = d.long_title.str.lower()
+    icd10 = (d.icd_version == '10') & (d.icd_code.str.startswith('F05') | (
+        d.icd_code.str.match(r'^F1\d') & title.str.contains('delirium')))
+    icd9 = (d.icd_version == '9') & (title.str.contains('delirium') | (d.icd_code == '2931'))
+    deli = set(zip(d.icd_version[icd10 | icd9].astype(int), d.icd_code[icd10 | icd9]))
+    hit = dx[[k in deli for k in zip(dx.v, dx.code)]]
+    tokens.append(pd.DataFrame({'subject_id': hit.subject_id, 'token': 'dx:delirium'}))
     return tokens
 
 
@@ -120,6 +130,7 @@ def main():
     parser.add_argument('--rx_map', type=str, default=f'{home}/maps/rxnorm_ndc_ingredients.csv')
     parser.add_argument('--rrf_dir', type=str, default=f'{home}/maps/rxnorm/rrf')
     parser.add_argument('--min_count', type=int, default=10)
+    parser.add_argument('--max_prevalence', type=float, default=0.95)
     args = parser.parse_args()
     hosp, out = os.path.join(args.mimic_dir, 'hosp'), args.out_dir
     maps = {'phecode': args.phecode_map, 'hfrs': args.hfrs_table, 'gems': args.gem_dir}
@@ -137,7 +148,12 @@ def main():
         groups = json.load(f)
     train = tok[tok.split == 'train']
     counts = train.groupby('token').size()
-    kept = set(counts[counts >= args.min_count].index)
+    share = counts / train.subject_id.nunique()
+    kept = set(counts[(counts >= args.min_count) & (share <= args.max_prevalence)].index)
+    with open(f'{out}/summary.json') as f:
+        dropped = json.load(f)['features']['dropped_near_universal']
+    r.check('near-universal tokens dropped', dropped == sorted(counts[(counts >= args.min_count) &
+                                                                      (share > args.max_prevalence)].index), str(dropped))
     # Merge tokens with identical training patients, keyed by the frozen patient set
     by_set = {}
     for t, s in train[train.token.isin(kept)].groupby('token').subject_id:
@@ -156,6 +172,7 @@ def main():
     r.check('no phecode >= 1000 in vocab', not any(t.startswith('phe:') and float(t[4:]) >= 1000 for t in members))
     r.check('no dropped HFRS category in vocab', not any(t.startswith('hfrs:') and t[5:] in HFRS_DROPPED for t in members))
     r.check('one insulin token', [t for t in members if t.startswith('rx:insulin')] == ['rx:insulin'])
+    r.check('delirium token in vocab', 'dx:delirium' in members)
 
     index = {t: i for i, t in enumerate(vocab)}
     for split in SPLITS:

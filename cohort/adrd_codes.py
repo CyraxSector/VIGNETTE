@@ -41,6 +41,13 @@ ICD9_ADRD = {
 SUBTYPES = ['alzheimer', 'vascular', 'frontotemporal', 'lewy_body',
             'senile_degeneration', 'other_specified', 'unspecified']
 
+# Delirium (regex on codes without dots). ICD-9 has dementia-with-delirium combination codes; ICD-10-CM codes
+# F05 next to the dementia code instead.
+DELIRIUM = {
+    9: r'^(2930|2931|29011|2903|29041|2910|29281)$',
+    10: r'^(F05.*|F1[0-9][129][23]1)$',
+}
+
 
 def adrd_subtype(icd_code, icd_version):
     code = str(icd_code).strip().upper().replace('.', '')

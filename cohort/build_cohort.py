@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix
 
-from adrd_codes import SUBTYPES, sql_rules
+from adrd_codes import DELIRIUM, SUBTYPES, sql_rules
 from frailty_codes import FALLS, GOALS_OF_CARE, HFRS_EXCLUDE
 from note_sections import DISCHARGE_SECTIONS, RADIOLOGY_SECTIONS, header_stats, to_long
 
@@ -167,7 +167,12 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
                     JOIN icd10_bridge b ON b.icd_version = d.icd_version AND b.icd_code = d.icd_code
                     JOIN context_rules r ON starts_with(b.icd10_code, r.prefix)
                     WHERE NOT EXISTS (SELECT 1 FROM phecode_map m
-                                      WHERE m.icd_version = d.icd_version AND m.icd_code = d.icd_code)"""]
+                                      WHERE m.icd_version = d.icd_version AND m.icd_code = d.icd_code)""",
+                 # Delirium shares integer phecode 290 with dementia
+                 f"""SELECT DISTINCT c.subject_id, 'dx:delirium' AS token
+                    FROM cohort c JOIN dx d USING (hadm_id)
+                    WHERE {' OR '.join(f"(d.icd_version = {v} AND regexp_matches(d.icd_code, '{p}'))"
+                                       for v, p in DELIRIUM.items())}"""]
     else:
         parts = ["""SELECT DISTINCT c.subject_id, 'dx' || d.icd_version || ':' || d.icd_code AS token
                     FROM cohort c JOIN dx d USING (hadm_id)"""]
@@ -222,10 +227,14 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map):
     con.execute("CREATE TABLE tokens AS " + '\nUNION\n'.join(parts))
 
 
-def export_features(con, out_dir, min_count, label):
-    vocab = [t for t, in con.execute(f"""
-        SELECT token FROM tokens JOIN splits USING (subject_id) WHERE split = 'train'
-        GROUP BY token HAVING count(*) >= {min_count} ORDER BY token""").fetchall()]
+def export_features(con, out_dir, min_count, max_prevalence, label):
+    n_train = con.execute("SELECT count(*) FROM splits WHERE split = 'train'").fetchone()[0]
+    counts = con.execute(f"""
+        SELECT token, count(*) FROM tokens JOIN splits USING (subject_id) WHERE split = 'train'
+        GROUP BY token HAVING count(*) >= {min_count} ORDER BY token""").fetchall()
+    # Tokens nearly every patient has (e.g. the phecode containing dementia) carry no information
+    vocab = [t for t, n in counts if n <= max_prevalence * n_train]
+    near_universal = [t for t, n in counts if n > max_prevalence * n_train]
     tokens = con.execute("SELECT subject_id, token FROM tokens").df()
     tokens = tokens[tokens.token.isin(vocab)]
     # Tokens present in exactly the same training patients cannot be told apart; merge them to one
@@ -263,7 +272,7 @@ def export_features(con, out_dir, min_count, label):
     by_type = {}
     for t in vocab:
         by_type[t.split(':')[0]] = by_type.get(t.split(':')[0], 0) + 1
-    return {'vocab_size': len(vocab), 'vocab_by_type': by_type,
+    return {'vocab_size': len(vocab), 'vocab_by_type': by_type, 'dropped_near_universal': near_universal,
             'merged_tokens': {'groups': len(groups), 'tokens': len(rename)}, 'splits': stats}
 
 
@@ -321,6 +330,7 @@ def main():
     parser.add_argument('--rx_map', type=str, default=f'{home}/maps/rxnorm_ndc_ingredients.csv',
                         help='NDC -> ingredient table from rxnorm_ndc_map.py')
     parser.add_argument('--min_count', type=int, default=10, help='minimum training patients per code')
+    parser.add_argument('--max_prevalence', type=float, default=0.95, help='maximum share of training patients per code')
     parser.add_argument('--temporal_test_groups', type=str, default='2017 - 2019',
                         help='comma-separated anchor_year_group values held out for temporal replication')
     parser.add_argument('--val_frac', type=float, default=0.1)
@@ -366,7 +376,7 @@ def main():
             LEFT JOIN (SELECT DISTINCT icd_version, icd_code, true AS has_phe FROM phecode_map) m
                    ON m.icd_version = d.icd_version AND m.icd_code = d.icd_code
             GROUP BY 1 ORDER BY 1""").fetchall()}
-    summary['features'] = export_features(con, args.out_dir, args.min_count, args.label)
+    summary['features'] = export_features(con, args.out_dir, args.min_count, args.max_prevalence, args.label)
     summary['notes'] = export_notes(con, args.out_dir)
     con.execute(f"COPY cohort TO '{args.out_dir}/cohort.parquet' (FORMAT parquet)")
     with open(os.path.join(args.out_dir, 'summary.json'), 'w') as f:

@@ -90,9 +90,9 @@ Default cohort definition:
 - Splits: patients in `anchor_year_group` 2017–2019 form a held-out temporal test set (`--temporal_test_groups`); the rest are split into train/validation/test (80/10/10) by a hash of `seed:subject_id`, so a patient keeps their split when the cohort definition changes.
 - Label: in-hospital death (`--label death_1y` or `readmit_30d` for alternatives). `readmit_30d` is false for in-hospital deaths.
 
-Features (codes seen in fewer than 10 training patients are dropped, `--min_count`):
+Features (codes seen in fewer than 10 training patients, `--min_count`, or in more than 95%, `--max_prevalence`, are dropped):
 
-- **Diagnoses** (`--dx_vocab phecode`, default): ICD-9 and ICD-10 codes mapped to integer Phecodes. Leaf Phecodes are rolled up because they split some concepts differently across ICD versions, and ICD-10-only Phecodes (≥ 1000) are dropped. Codes without a Phecode are mapped to ICD-10 (ICD-9 through the GEMs) and kept if they are on the HFRS list (`hfrs:<category>`, dementia categories excluded, falls W00–W19 merged into `hfrs:falls`) or are do-not-resuscitate (`goc:dnr`) or palliative care (`goc:palliative`) codes. `--dx_vocab icd` uses raw ICD codes instead.
+- **Diagnoses** (`--dx_vocab phecode`, default): ICD-9 and ICD-10 codes mapped to integer Phecodes. Leaf Phecodes are rolled up because they split some concepts differently across ICD versions, and ICD-10-only Phecodes (≥ 1000) are dropped. Codes without a Phecode are mapped to ICD-10 (ICD-9 through the GEMs) and kept if they are on the HFRS list (`hfrs:<category>`, dementia categories excluded, falls W00–W19 merged into `hfrs:falls`) or are do-not-resuscitate (`goc:dnr`) or palliative care (`goc:palliative`) codes. Delirium, which shares Phecode 290 with dementia, gets its own `dx:delirium` token (`adrd_codes.DELIRIUM`). `--dx_vocab icd` uses raw ICD codes instead.
 - **Labs**: first-24-hour results binned by training-set z-score, excluding sample-quality indices and toxicology screens (`--no_labs`).
 - **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped. All insulin types become one `rx:insulin` token (`--rx_vocab name` for raw drug names, `--no_meds`).
 
