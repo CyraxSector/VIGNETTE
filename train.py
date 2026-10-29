@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader
 from collections import Counter
 import json
 import pickle
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 from tqdm import tqdm
 from datetime import datetime
 from model import VariationalGNN
@@ -29,6 +29,7 @@ def main():
     parser.add_argument('--lbd', type=float, default=1.0, help='regularization')
     parser.add_argument('--mask_rate', type=float, default=0.1, help='fraction of observed codes dropped per patient during training')
     parser.add_argument('--epochs', type=int, default=50, help='number of epochs')
+    parser.add_argument('--lr_step', type=int, default=5, help='epochs between halvings of the learning rate')
 
     args = parser.parse_args()
     result_path = args.result_path
@@ -72,10 +73,10 @@ def main():
     val_loader = DataLoader(dataset=EHRData(val_x, val_y), batch_size=BATCH_SIZE,
                             collate_fn=collate_fn, num_workers=torch.cuda.device_count(), shuffle=False)
     optimizer = optim.Adam([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-8)
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=0.5)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.lr_step, gamma=0.5)
 
     # Train models
-    best_auprc, best_epoch = -1, -1
+    best_ap, best_epoch = -1, -1
     for epoch in range(number_of_epochs):
         print("Learning rate:{}".format(optimizer.param_groups[0]['lr']))
         ratio = Counter(train_y)
@@ -96,12 +97,15 @@ def main():
         scheduler.step()
         n = len(train_loader)
         val_auprc, (_, val_prob, val_true) = evaluate(model, val_loader, len(val_y))
-        msg = 'epoch:%d AUPRC:%f AUROC:%f; loss: %.4f, bce: %.4f, kld: %.4f' % (
-            epoch + 1, val_auprc, roc_auc_score(val_true, val_prob), total_loss[0]/n, total_loss[1]/n, total_loss[2]/n)
+        val_ap = average_precision_score(val_true, val_prob)
+        msg = 'epoch:%d AUPRC:%f AP:%f AUROC:%f; loss: %.4f, bce: %.4f, kld: %.4f' % (
+            epoch + 1, val_auprc, val_ap, roc_auc_score(val_true, val_prob),
+            total_loss[0]/n, total_loss[1]/n, total_loss[2]/n)
         logging.info(msg)
         print(msg)
-        if val_auprc > best_auprc:
-            best_auprc, best_epoch = val_auprc, epoch + 1
+        # Select on average precision, as in baseline.py
+        if val_ap > best_ap:
+            best_ap, best_epoch = val_ap, epoch + 1
             torch.save(model.state_dict(), '%s/best_model' % result_root)
 
     # Score the best checkpoint on the held-out splits
@@ -114,7 +118,8 @@ def main():
         loader = DataLoader(dataset=EHRData(x, y), batch_size=BATCH_SIZE, collate_fn=collate_fn, shuffle=False)
         auprc, (_, prob, true) = evaluate(model, loader, len(y))
         results[split] = {'n': int(len(y)), 'positive_rate': float(np.mean(y)),
-                          'auprc': float(auprc), 'auroc': float(roc_auc_score(true, prob))}
+                          'auprc': float(auprc), 'ap': float(average_precision_score(true, prob)),
+                          'auroc': float(roc_auc_score(true, prob))}
     logging.info(json.dumps(results))
     print(json.dumps(results, indent=2))
     with open('%s/results.json' % result_root, 'w') as f:
