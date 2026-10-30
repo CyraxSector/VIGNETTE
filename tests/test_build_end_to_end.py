@@ -130,3 +130,37 @@ def test_verify_features_agrees(mini_mimic, build_name, extra, request):
     # The 109-category check is specific to the real HFRS table
     assert [l for l in failed if 'HFRS table has 109' not in l] == [], res.stdout[-3000:]
     assert any(l.startswith('PASS  train: matrix = independent tokens') for l in res.stdout.splitlines())
+
+
+def note_file(path, rows):
+    import pandas as pd
+    duckdb.register('nc', pd.DataFrame(rows, columns=['subject_id', 'token']))
+    duckdb.sql(f"COPY nc TO '{path}' (FORMAT parquet)")
+    duckdb.unregister('nc')
+    return str(path)
+
+
+def test_note_concepts_are_added(mini_mimic, tmp_path):
+    # Patient 2 is not in the cohort, so its concept must be ignored
+    notes = note_file(tmp_path / 'nc.parquet', [(1, 'note:C9000001'), (7, 'note:C9000001'), (7, 'note:C9000002'),
+                                                 (2, 'note:C9000003')])
+    out = build(mini_mimic, tmp_path / 'out', '--note_concepts', notes)
+    tokens = patient_tokens(out)
+    vocab = json.load(open(out / 'vocab.json'))
+    groups = json.load(open(out / 'vocab_groups.json'))
+    members = {m for t in vocab for m in groups.get(t, [t])}
+    assert 'note:C9000003' not in members
+    assert {'note:C9000001', 'note:C9000002'} <= members
+    assert any(m.startswith('note:') for t in tokens[7] for m in groups.get(t, [t]))
+
+
+def test_verify_features_with_note_concepts(mini_mimic, tmp_path):
+    notes = note_file(tmp_path / 'nc.parquet', [(1, 'note:C9000001'), (7, 'note:C9000001'), (7, 'note:C9000002')])
+    out = build(mini_mimic, tmp_path / 'out', '--note_concepts', notes)
+    m = mini_mimic['maps']
+    res = run('verify_features.py', '--mimic_dir', mini_mimic['mimic'], '--out_dir', str(out),
+              '--phecode_map', f'{m}/phecodes.csv', '--hfrs_table', f'{m}/hfrs.csv', '--gem_dir', f'{m}/gems',
+              '--rx_map', f'{m}/rx_map.csv', '--rrf_dir', f'{m}/rrf', '--min_count', '1', '--note_concepts', notes)
+    failed = [l for l in res.stdout.splitlines() if l.startswith('FAIL') and 'HFRS table has 109' not in l]
+    assert failed == [], res.stdout[-3000:]
+    assert 'PASS  note concepts only for cohort patients' in res.stdout

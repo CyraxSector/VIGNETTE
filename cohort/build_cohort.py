@@ -155,7 +155,8 @@ def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
     con.execute("CREATE OR REPLACE TABLE cohort AS SELECT c.*, s.split FROM cohort c JOIN splits s USING (subject_id)")
 
 
-def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_tokens='all', rx_hours=0):
+def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_tokens='all', rx_hours=0,
+                 note_concepts=None):
     if dx_vocab == 'phecode':
         # Integer phecodes: the leaf level often splits one concept differently for ICD-9 and ICD-10
         parts = ["""SELECT DISTINCT c.subject_id, 'phe:' || split_part(m.phecode, '.', 1) AS token
@@ -228,6 +229,10 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_
         parts.append(f"""
             SELECT DISTINCT subject_id, 'rx:' || CASE {groups} ELSE i END AS token
             FROM (SELECT subject_id, unnest(string_split(ingredients, ';')) AS i FROM rx WHERE ingredients IS NOT NULL)""")
+    if note_concepts:
+        # UMLS concepts from admission-time note sections (note_concepts.py)
+        parts.append(f"""SELECT CAST(subject_id AS BIGINT) subject_id, token FROM '{note_concepts}'
+                         WHERE CAST(subject_id AS BIGINT) IN (SELECT subject_id FROM cohort)""")
     con.execute("CREATE TABLE tokens AS " + '\nUNION\n'.join(parts))
 
 
@@ -291,7 +296,8 @@ def export_notes(con, out_dir):
         con.execute(f"""CREATE TABLE {table}_sections (note_id VARCHAR, subject_id BIGINT, hadm_id BIGINT,
                         section VARCHAR, text VARCHAR, n_chars INT)""")
         con.executemany(f"INSERT INTO {table}_sections VALUES (?, ?, ?, ?, ?, ?)", rows)
-        con.execute(f"COPY {table}_sections TO '{out_dir}/{table}_sections.parquet' (FORMAT parquet)")
+        con.execute(f"""COPY (SELECT s.*, n.charttime FROM {table}_sections s JOIN {table} n USING (note_id))
+                        TO '{out_dir}/{table}_sections.parquet' (FORMAT parquet)""")
         hs = header_stats((n[3] for n in notes), sections)
         out[table] = {'notes': small(hs['n_notes']),
                       'section_coverage': {s: small(c) for s, c in hs['coverage'].items()},
@@ -334,6 +340,7 @@ def main():
     parser.add_argument('--lab_tokens', type=str, default='all', choices=['all', 'abnormal'],
                         help='abnormal keeps only results outside the lab reference range (labevents.flag)')
     parser.add_argument('--no_meds', action='store_true', help='skip prescription features')
+    parser.add_argument('--note_concepts', type=str, help='note_concepts.parquet from note_concepts.py (note: tokens)')
     parser.add_argument('--rx_hours', type=int, default=0,
                         help='keep prescriptions started before admission + this many hours (0 = whole stay)')
     parser.add_argument('--rx_vocab', type=str, default='ingredient', choices=['ingredient', 'name'],
@@ -368,7 +375,8 @@ def main():
     if args.dx_vocab == 'phecode':
         load_phecodes(con, args.phecode_map)
         load_context_rules(con, args.hfrs_table, args.gem_dir)
-    build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds, args.rx_vocab, args.rx_map, args.lab_tokens, args.rx_hours)
+    build_tokens(con, hosp, args.dx_vocab, not args.no_labs, not args.no_meds, args.rx_vocab, args.rx_map, args.lab_tokens, args.rx_hours,
+                 args.note_concepts)
     summary = {'attrition': [(step, small(n)) for step, n in attrition], 'cohort': summarize(con)}
     if not args.no_meds and args.rx_vocab == 'ingredient':
         n_rx, by_ndc, by_name = con.execute("""

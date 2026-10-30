@@ -39,6 +39,7 @@ Code maps (public, but download them yourself):
 - Hospital Frailty Risk Score codes, Table A2 of the appendix to Gilbert et al., *Lancet* 2018, saved as `hfrs_gilbert2018_tableA2.csv` (columns `icd10_category`, `description`, `points`).
 - [CMS](https://www.cms.gov/medicare/coding-billing/icd-10-codes) 2018 ICD-10-CM General Equivalence Mappings (`2018_I9gem.txt`, `2018_I10gem.txt`) to bring ICD-9 codes onto the HFRS and goals-of-care lists.
 - [RxNorm Full release](https://www.nlm.nih.gov/research/umls/rxnorm/docs/rxnormfiles.html) (requires a UMLS licence; we use the 2026-10-05 release) for drug ingredients.
+- [UMLS Metathesaurus](https://www.nlm.nih.gov/research/umls/licensedcontent/umlsknowledgesources.html) (`MRCONSO.RRF`, `MRSTY.RRF`; requires a UMLS licence) for note concepts.
 
 Expected layout (the defaults; every path can be changed on the command line):
 
@@ -51,7 +52,10 @@ Expected layout (the defaults; every path can be changed on the command line):
 │   ├── hfrs_gilbert2018_tableA2.csv
 │   ├── gems/2018_I9gem.txt, 2018_I10gem.txt
 │   ├── rxnorm/rrf/RXNCONSO.RRF, RXNREL.RRF, RXNSAT.RRF
-│   └── rxnorm_ndc_ingredients.csv   # output of rxnorm_ndc_map.py
+│   ├── rxnorm_ndc_ingredients.csv   # output of rxnorm_ndc_map.py
+│   ├── umls/MRCONSO.RRF, MRSTY.RRF
+│   ├── umls_subset/                 # note_concepts.py subset
+│   └── quickumls/                   # note_concepts.py index
 └── derived/vignette/                # outputs of build_cohort.py
 ```
 
@@ -75,8 +79,15 @@ Default cohort definition:
 Features (codes seen in fewer than 10 training patients, `--min_count`, or in more than 95%, `--max_prevalence`, are dropped):
 
 - **Diagnoses** (`--dx_vocab phecode`, default): ICD-9 and ICD-10 codes mapped to integer Phecodes. Leaf Phecodes are rolled up because they split some concepts differently across ICD versions, and ICD-10-only Phecodes (≥ 1000) are dropped. Codes without a Phecode are mapped to ICD-10 (ICD-9 through the GEMs) and kept if they are on the HFRS list (`hfrs:<category>`, dementia categories excluded, falls W00–W19 merged into `hfrs:falls`) or are do-not-resuscitate (`goc:dnr`) or palliative care (`goc:palliative`) codes. Delirium, which shares Phecode 290 with dementia, gets its own `dx:delirium` token (`adrd_codes.DELIRIUM`). `--dx_vocab icd` uses raw ICD codes instead.
-- **Labs**: first-24-hour results binned by training-set z-score, excluding sample-quality indices and toxicology screens (`--no_labs`).
-- **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped. All insulin types become one `rx:insulin` token (`--rx_vocab name` for raw drug names, `--no_meds`).
+- **Labs**: first-24-hour results binned by training-set z-score, excluding sample-quality indices and toxicology screens (`--no_labs`). `--lab_tokens abnormal` keeps only results flagged outside the laboratory reference range (`labevents.flag`), so that a token records an abnormal value rather than that a test was ordered.
+- **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped. All insulin types become one `rx:insulin` token (`--rx_vocab name` for raw drug names, `--no_meds`). `--rx_hours 24` keeps only orders started before admission + 24 h, so that treatment given late in the stay does not leak the outcome.
+- **Note concepts** (`--note_concepts`): UMLS concepts from admission-time note sections, see below.
+
+For subphenotyping we use `--lab_tokens abnormal --rx_hours 24`.
+
+### Note concepts
+
+`cohort/note_concepts.py` extracts UMLS concepts (disorders, findings, signs and symptoms, injuries, behaviour, daily activities) from admission-time sections: the discharge note's chief complaint, history of present illness and past medical history, and radiology indications and impressions from the first 24 hours. Physical exam (often not stated whether admission or discharge) and social history (almost always de-identified) are left out. Concepts are matched with QuickUMLS and kept only when ConText marks them as affirmed and about the patient (not negated, hypothetical, uncertain or about family).
 
 ## Checking the outputs
 
@@ -93,6 +104,7 @@ The two verification scripts re-derive the cohort, outcomes, splits and every fe
 
 ```
 python -m pytest
+~/.venvs/vignette-nlp/bin/python -m pytest tests/test_note_concepts.py   # note concepts, NLP environment
 ```
 
 Unit tests cover the cohort rules (ADRD and delirium codes, splits, vocabulary selection, note sections, the RxNorm walk) and the evaluation metrics. An end-to-end test builds a cohort from a small synthetic MIMIC-shaped dataset and runs both verification scripts on it. All test data are invented, no MIMIC data is needed or used.

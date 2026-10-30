@@ -138,6 +138,7 @@ def main():
     parser.add_argument('--max_prevalence', type=float, default=0.95)
     parser.add_argument('--lab_tokens', type=str, default='all', choices=['all', 'abnormal'])
     parser.add_argument('--rx_hours', type=int, default=0)
+    parser.add_argument('--note_concepts', type=str)
     args = parser.parse_args()
     hosp, out = os.path.join(args.mimic_dir, 'hosp'), args.out_dir
     maps = {'phecode': args.phecode_map, 'hfrs': args.hfrs_table, 'gems': args.gem_dir}
@@ -146,7 +147,15 @@ def main():
     coh = duckdb.sql(f"SELECT subject_id, hadm_id, admittime, split FROM '{out}/cohort.parquet'").df()
     labs, lab_excluded = lab_tokens(hosp, coh, args.lab_tokens == 'abnormal')
     check_rx_map(args.rx_map, args.rrf_dir, r)
-    tok = pd.concat(diagnosis_tokens(hosp, maps, coh, r) + labs + drug_tokens(hosp, coh, args.rx_map, args.rx_hours)).drop_duplicates()
+    notes = []
+    if args.note_concepts:
+        # Note concepts are an input here, like the code maps; only cohort patients may carry them
+        nc = duckdb.sql(f"SELECT subject_id, token FROM '{args.note_concepts}'").df()
+        r.check('note concepts only for cohort patients', nc.subject_id.isin(coh.subject_id).all())
+        r.check('note tokens are note:<CUI>', nc.token.str.match(r'^note:C\d{7}$').all())
+        notes = [nc]
+    tok = pd.concat(diagnosis_tokens(hosp, maps, coh, r) + labs + drug_tokens(hosp, coh, args.rx_map, args.rx_hours)
+                    + notes).drop_duplicates()
     tok = tok.merge(coh[['subject_id', 'split']], on='subject_id')
 
     with open(f'{out}/vocab.json') as f:
