@@ -86,7 +86,7 @@ def main():
     coh = duckdb.sql(f"SELECT * FROM '{out}/cohort.parquet'").df()
     with open(f'{out}/summary.json') as f:
         reported = [c for _, c in json.load(f)['attrition']]
-    r.check('attrition matches summary.json', n == reported, f'{[small(x) for x in n]} vs {reported}')
+    r.check('attrition matches summary.json', [small(x) for x in n] == reported, f'{[small(x) for x in n]} vs {reported}')
     r.check('one row per patient', coh.subject_id.is_unique and coh.hadm_id.is_unique)
     r.check('same index admissions', set(zip(idx.subject_id, idx.hadm_id)) == set(zip(coh.subject_id, coh.hadm_id)))
 
@@ -127,11 +127,14 @@ def main():
                         [split_rule(s, args.seed, args.val_frac, args.test_frac) for s in coh.subject_id])
     r.check('split = hash rule', (expected == coh.split.values).all())
     frac = coh[coh.split != 'temporal_test'].split.value_counts(normalize=True).round(3).to_dict()
-    r.check('dev split fractions', abs(frac['validation'] - args.val_frac) < 0.02 and abs(frac['test'] - args.test_frac) < 0.02,
+    r.check('dev split fractions', abs(frac.get('validation', 0) - args.val_frac) < 0.02 and abs(frac.get('test', 0) - args.test_frac) < 0.02,
             str(frac))
     with open(f'{out}/vocab.json') as f:
         vocab = json.load(f)
     for split in SPLITS:
+        if not os.path.exists(f'{out}/{split}_csr.pkl'):
+            r.check(f'{split}: no patients, no file', (coh.split == split).sum() == 0)
+            continue
         with open(f'{out}/{split}_csr.pkl', 'rb') as f:
             x, y = pickle.load(f)
         with open(f'{out}/{split}_ids.pkl', 'rb') as f:

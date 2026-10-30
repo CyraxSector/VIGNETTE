@@ -183,6 +183,8 @@ def main():
 
     index = {t: i for i, t in enumerate(vocab)}
     for split in SPLITS:
+        if not os.path.exists(f'{out}/{split}_csr.pkl'):
+            continue
         with open(f'{out}/{split}_csr.pkl', 'rb') as f:
             x = pickle.load(f)[0].tocoo()
         if split == 'train':
@@ -215,7 +217,7 @@ def main():
             continue
         with open(path) as f:
             hits = [h for h in small_ints(json.load(f)) if not any(
-                k in h for k in ['vocab_by_type', 'merged_tokens', 'criteria', '/tokens', '/flagged'])]
+                k in h for k in ['vocab_size', 'vocab_by_type', 'merged_tokens', 'criteria', '/tokens', '/flagged'])]
         r.check(f'{name}: no unsuppressed counts 1-9', not hits, str(hits[:5]))
     r.finish()
 

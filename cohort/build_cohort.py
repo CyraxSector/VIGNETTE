@@ -231,24 +231,27 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_
     con.execute("CREATE TABLE tokens AS " + '\nUNION\n'.join(parts))
 
 
-def export_features(con, out_dir, min_count, max_prevalence, label):
-    n_train = con.execute("SELECT count(*) FROM splits WHERE split = 'train'").fetchone()[0]
-    counts = con.execute(f"""
-        SELECT token, count(*) FROM tokens JOIN splits USING (subject_id) WHERE split = 'train'
-        GROUP BY token HAVING count(*) >= {min_count} ORDER BY token""").fetchall()
+def select_vocab(tokens, train_ids, min_count, max_prevalence):
+    # tokens: distinct (subject_id, token) rows for all patients
+    counts = tokens[tokens.subject_id.isin(train_ids)].groupby('token').size()
+    counts = counts[counts >= min_count]
     # Tokens nearly every patient has (e.g. the phecode containing dementia) carry no information
-    vocab = [t for t, n in counts if n <= max_prevalence * n_train]
-    near_universal = [t for t, n in counts if n > max_prevalence * n_train]
-    tokens = con.execute("SELECT subject_id, token FROM tokens").df()
+    near_universal = sorted(counts[counts > max_prevalence * len(train_ids)].index)
+    vocab = sorted(counts[counts <= max_prevalence * len(train_ids)].index)
     tokens = tokens[tokens.token.isin(vocab)]
     # Tokens present in exactly the same training patients cannot be told apart; merge them to one
-    train_ids = con.execute("SELECT subject_id FROM splits WHERE split = 'train'").df().subject_id
     patients = tokens[tokens.subject_id.isin(train_ids)].groupby('token').subject_id.agg(lambda s: tuple(sorted(s)))
     groups = {g[0] + f'+{len(g) - 1}': g for g in patients.reset_index().groupby('subject_id').token.agg(sorted)
               if len(g) > 1}
     rename = {t: name for name, g in groups.items() for t in g}
     tokens = tokens.assign(token=tokens.token.map(lambda t: rename.get(t, t))).drop_duplicates()
-    vocab = sorted({rename.get(t, t) for t in vocab})
+    return tokens, sorted({rename.get(t, t) for t in vocab}), groups, near_universal
+
+
+def export_features(con, out_dir, min_count, max_prevalence, label):
+    train_ids = con.execute("SELECT subject_id FROM splits WHERE split = 'train'").df().subject_id
+    tokens, vocab, groups, near_universal = select_vocab(
+        con.execute("SELECT subject_id, token FROM tokens").df(), train_ids, min_count, max_prevalence)
     index = {t: i for i, t in enumerate(vocab)}
     stats = {}
     for split in SPLITS:
@@ -277,7 +280,7 @@ def export_features(con, out_dir, min_count, max_prevalence, label):
     for t in vocab:
         by_type[t.split(':')[0]] = by_type.get(t.split(':')[0], 0) + 1
     return {'vocab_size': len(vocab), 'vocab_by_type': by_type, 'dropped_near_universal': near_universal,
-            'merged_tokens': {'groups': len(groups), 'tokens': len(rename)}, 'splits': stats}
+            'merged_tokens': {'groups': len(groups), 'tokens': sum(len(g) for g in groups.values())}, 'splits': stats}
 
 
 def export_notes(con, out_dir):

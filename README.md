@@ -2,9 +2,7 @@
 
 **VarIational Graph-and-Note Embeddings for subTyping dEmentia**
 
-VIGNETTE is a research codebase for unsupervised subphenotyping of hospitalized patients with Alzheimer's disease and related dementias (ADRD), using structured EHR data and clinical notes from MIMIC-IV.
-
-It extends the variationally regularized graph neural network (VGNN) of Zhu & Razavian, [Variationally Regularized Graph-based Representation Learning for Electronic Health Records](https://arxiv.org/abs/1912.03761) (original code: [NYUMedML/GNN_for_EHR](https://github.com/NYUMedML/GNN_for_EHR)).
+VIGNETTE extends the variationally regularized graph neural network (VGNN) of Zhu & Razavian, [Variationally Regularized Graph-based Representation Learning for Electronic Health Records](https://arxiv.org/abs/1912.03761) (original code: [NYUMedML/GNN_for_EHR](https://github.com/NYUMedML/GNN_for_EHR)) for unsupervised subphenotyping of hospitalized patients with Alzheimer's disease and related dementias (ADRD), using structured EHR data and clinical notes from MIMIC-IV.
 
 ## Aims
 
@@ -13,22 +11,6 @@ It extends the variationally regularized graph neural network (VGNN) of Zhu & Ra
 - Validate without manual chart review: cluster stability, temporal replication across `anchor_year_group`, association with outcomes (in-hospital death, 1-year death, 30-day readmission), and concordance with the literature.
 
 Planned model: graph attention over code and note-concept nodes, self-attention over note chunk embeddings, a variational mixture-of-Gaussians prior over patient embeddings, trained with masked reconstruction and cross-modal contrastive objectives.
-
-## Repository layout
-
-| Path | Description |
-|---|---|
-| `model.py` | VGNN model (graph attention encoder/decoder with variational regularization) |
-| `train.py` | Training loop for the VGNN baseline |
-| `utils.py` | Train/evaluate steps, dataset, collate function, device selection |
-| `cohort/build_cohort.py` | Builds the ADRD cohort, splits, feature matrices and note sections |
-| `cohort/adrd_codes.py` | ICD-9 / ICD-10 ADRD code definitions and subtypes |
-| `cohort/frailty_codes.py` | Frailty (HFRS) and goals-of-care diagnosis tokens |
-| `cohort/note_sections.py` | Section splitting for discharge and radiology notes |
-| `cohort/rxnorm_ndc_map.py` | Builds the NDC → RxNorm ingredient table from an RxNorm release |
-| `cohort/era_audit.py` | Compares token prevalence between ICD-9 and ICD-10 era admissions |
-| `cohort/verify_cohort.py`, `cohort/verify_features.py` | Independent re-derivation of the cohort and feature outputs |
-| `data/mimic/preprocess_mimic.py` | Original NYU MIMIC-III preprocessing, kept for reference |
 
 ## Setup
 
@@ -96,19 +78,6 @@ Features (codes seen in fewer than 10 training patients, `--min_count`, or in mo
 - **Labs**: first-24-hour results binned by training-set z-score, excluding sample-quality indices and toxicology screens (`--no_labs`).
 - **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped. All insulin types become one `rx:insulin` token (`--rx_vocab name` for raw drug names, `--no_meds`).
 
-Outputs in `--out_dir`:
-
-| File | Contents |
-|---|---|
-| `{split}_csr.pkl` | `(x, y)`: sparse patient-by-code matrix and labels |
-| `{split}_ids.pkl` | `subject_id` for each row |
-| `vocab.json` | Code vocabulary (column order of `x`) |
-| `vocab_groups.json` | Members of each merged token |
-| `cohort.parquet` | Index admissions with subtype flags, outcomes and split |
-| `discharge_sections.parquet`, `radiology_sections.parquet` | Notes split into sections |
-| `summary.json` | Aggregate statistics only: attrition, demographics, feature, code-mapping and note-section coverage (counts below 10 shown as `<10`) |
-| `era_audit.json` | Output of `era_audit.py`: tokens whose prevalence differs between ICD-9 and ICD-10 era admissions (aggregates only) |
-
 ## Checking the outputs
 
 ```
@@ -119,6 +88,14 @@ python era_audit.py
 ```
 
 The two verification scripts re-derive the cohort, outcomes, splits and every feature token independently with pandas and compare them with the build outputs; they exit with status 1 on any failure. They restate the cohort rules on purpose, so update them whenever a rule in `build_cohort.py` changes. All three take the same `--mimic_dir` and `--out_dir` as `build_cohort.py`.
+
+## Tests
+
+```
+python -m pytest
+```
+
+Unit tests cover the cohort rules (ADRD and delirium codes, splits, vocabulary selection, note sections, the RxNorm walk) and the evaluation metrics. An end-to-end test builds a cohort from a small synthetic MIMIC-shaped dataset and runs both verification scripts on it. All test data are invented, no MIMIC data is needed or used.
 
 ## Training the VGNN baseline
 
