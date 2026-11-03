@@ -20,7 +20,12 @@ UMLS = [
     ('C9000007', 'ENG', 'SNOMEDCT_US', 'obsolete term', 'O', 'T047'),  # suppressed
     ('C9000008', 'SPA', 'SNOMEDCT_US', 'demencia', 'N', 'T048'),       # not English
     ('C9000009', 'ENG', 'OTHER_SOURCE', 'syncope', 'N', 'T184'),       # source not selected
+    ('C9000010', 'ENG', 'SNOMEDCT_US', 'possible', 'N', 'T033'),       # SNOMED qualifier value
+    ('C9000011', 'ENG', 'SNOMEDCT_US', 'agitation', 'N', 'T033'),      # SNOMED finding
+    ('C0558061', 'ENG', 'SNOMEDCT_US', 'not confused', 'N', 'T033'),   # real CUI on the exclusion list
 ]
+# SNOMED fully specified names, which carry the semantic tag
+FULLY_SPECIFIED = [('C9000010', 'Possible (qualifier value)'), ('C9000011', 'Feeling agitated (finding)')]
 
 
 @pytest.fixture(scope='module')
@@ -30,6 +35,8 @@ def index(tmp_path_factory):
     umls.mkdir()
     conso = [[cui, lat, 'P', 'L1', 'PF', 'S1', 'Y', f'A{k}', '', '', '', sab, 'PT', 'X', s, '0', sup, '']
              for k, (cui, lat, sab, s, sup, _) in enumerate(UMLS)]
+    conso += [[cui, 'ENG', 'P', 'L1', 'PF', 'S1', 'N', f'F{k}', '', '', '', 'SNOMEDCT_US', 'FN', 'X', s, '0', 'N', '']
+              for k, (cui, s) in enumerate(FULLY_SPECIFIED)]
     nc.write_rrf(pd.DataFrame(conso), umls / 'MRCONSO.RRF')
     nc.write_rrf(pd.DataFrame([[cui, tui, '', '', '', ''] for cui, *_, tui in UMLS]), umls / 'MRSTY.RRF')
     nc.umls_subset(str(umls), str(subset))
@@ -49,7 +56,8 @@ def cuis(nlp, text):
 
 def test_subset_keeps_selected_concepts_only(index):
     names = pd.read_csv(index['subset'] / 'names.csv')
-    assert set(names.cui) == {'C9000001', 'C9000002', 'C9000003', 'C9000004', 'C9000005'}
+    # 'possible' is only a SNOMED qualifier value; 'agitation' is a SNOMED finding
+    assert set(names.cui) == {'C9000001', 'C9000002', 'C9000003', 'C9000004', 'C9000005', 'C9000011', 'C0558061'}
 
 
 @pytest.mark.parametrize('text, expected', [
@@ -58,6 +66,7 @@ def test_subset_keeps_selected_concepts_only(index):
     ('Return to the ED if confusion develops.', set()),               # hypothetical
     ('Mother had dementia.', set()),                                  # family
     ('Possible delirium.', set()),                                    # uncertain
+    ('Patient is not confused.', set()),                              # negation inside the concept: excluded CUI
     ('History of hypertension.', {'C9000004'}),                       # historical mentions are kept
     ('Found on the floor after a fall, now with confusion.', {'C9000005', 'C9000002'}),
     ('Takes aspirin daily.', set()),                                  # drugs are not extracted
@@ -89,3 +98,17 @@ def test_sections_use_admission_time_only(tmp_path):
         duckdb.sql(f"COPY df TO '{tmp_path}/{name}.parquet' (FORMAT parquet)")
         duckdb.unregister('df')
     assert sorted(nc.sections(str(tmp_path)).text) == ['a', 'b', 'e']
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('Narrative.\nROS: denies fever, night sweats, sore throat', 'Narrative.'),
+    ('Narrative.\nReview of systems: negative\nmore list\n\nLater narrative.', 'Narrative.\n\nLater narrative.'),
+    ('Narrative mentioning ros in a sentence.', 'Narrative mentioning ros in a sentence.'),
+    ('Narrative only.', 'Narrative only.'),
+    # a whitespace-only line ends the block
+    ('Narrative.\nROS: negative\n   \nLater narrative.', 'Narrative.\n\nLater narrative.'),
+    # every block is removed
+    ('A.\nROS: x\n\nB.\nReview of systems: y', 'A.\n\nB.'),
+])
+def test_strip_review_of_systems(text, expected):
+    assert nc.strip_ros(text) == expected

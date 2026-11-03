@@ -8,6 +8,7 @@ Extract UMLS concepts from admission-time note sections.
 import argparse
 import logging
 import os
+import re
 import sys
 from types import SimpleNamespace
 
@@ -19,11 +20,20 @@ import pandas as pd
 DISCHARGE = ['chief_complaint', 'hpi', 'pmh']
 RADIOLOGY = ['indication', 'impression']
 RADIOLOGY_HOURS = 24
+ROS = re.compile(r'(?im)^[ \t]*(ros|review of systems?)\b')
+BLANK = re.compile(r'\n[ \t]*\n')
 # Disorders, findings, signs and symptoms, injuries, behaviour and daily activities
 SEMTYPES = {'T020', 'T033', 'T037', 'T046', 'T047', 'T048', 'T053', 'T054', 'T055', 'T056', 'T184', 'T190', 'T191'}
 SOURCES = {'SNOMEDCT_US', 'MTH', 'MSH', 'HPO', 'CHV', 'MEDLINEPLUS', 'ICD10CM'}
+NON_CLINICAL_TAGS = {'qualifier value', 'intended site', 'observable entity', 'attribute'}
 # Mentions with any of these ConText attributes are not counted; historical mentions are kept
 EXCLUDED = ['is_negated', 'is_hypothetical', 'is_family', 'is_uncertain']
+# Excluded at mention level so that QuickUMLS cannot fall back to a shorter match (e.g. 'confused')
+EXCLUDED_CUIS = {
+    'C0278060',  # Mental state: generic observable
+    'C0558061',  # Not confused: the negation is inside the concept, so ConText cannot mark it
+    'C0455458',  # PMH - past medical history: a section header
+}
 MRCONSO = ['CUI', 'LAT', 'TS', 'LUI', 'STT', 'SUI', 'ISPREF', 'AUI', 'SAUI', 'SCUI', 'SDUI', 'SAB', 'TTY', 'CODE', 'STR',
            'SRL', 'SUPPRESS', 'CVF']
 MRSTY = ['CUI', 'TUI', 'STN', 'STY', 'ATUI', 'CVF']
@@ -59,6 +69,13 @@ def umls_subset(umls_dir, out_dir):
         SELECT {', '.join(MRCONSO)} FROM {rrf(f'{umls_dir}/MRCONSO.RRF', MRCONSO)}
         WHERE LAT = 'ENG' AND SUPPRESS = 'N' AND SAB IN ({sabs}) AND CUI IN (SELECT CUI FROM sty)
           AND length(STR) >= 3 AND regexp_matches(STR, '[A-Za-z]{{3}}')""").df()
+    # SNOMED files modifiers such as 'possible', 'history of' and 'unable' as findings; its fully specified
+    # names tag them, so drop concepts whose SNOMED tags are all non-clinical
+    fsn = con.execute(f"""
+        SELECT CUI, regexp_extract(STR, '\\(([^()]*)\\)$', 1) AS tag FROM {rrf(f'{umls_dir}/MRCONSO.RRF', MRCONSO)}
+        WHERE SAB = 'SNOMEDCT_US' AND TTY = 'FN'""").df()
+    modifier = fsn.groupby('CUI').tag.agg(lambda t: set(t) <= NON_CLINICAL_TAGS)
+    conso = conso[~conso.CUI.isin(modifier[modifier].index)]
     write_rrf(conso, os.path.join(out_dir, 'MRCONSO.RRF'))
     write_rrf(sty[sty.CUI.isin(conso.CUI)], os.path.join(out_dir, 'MRSTY.RRF'))
     # Preferred names for reporting (public UMLS content)
@@ -95,19 +112,33 @@ def build_nlp(index_dir, threshold=0.9):
 
 def mentions(doc):
     # CUIs of affirmed mentions about the patient
-    return {ent.label_ for ent in doc.ents if not any(getattr(ent._, a) for a in EXCLUDED)}
+    return {ent.label_ for ent in doc.ents
+            if ent.label_ not in EXCLUDED_CUIS and not any(getattr(ent._, a) for a in EXCLUDED)}
 
 
 def sections(out_dir):
     # Admission-time sections of the cohort notes: discharge note sections, radiology within the first 24h
     disc = ', '.join(f"'{s}'" for s in DISCHARGE)
     rad = ', '.join(f"'{s}'" for s in RADIOLOGY)
-    return duckdb.sql(f"""
+    rows = duckdb.sql(f"""
         SELECT subject_id, section, text FROM '{out_dir}/discharge_sections.parquet' WHERE section IN ({disc})
         UNION ALL
         SELECT r.subject_id, r.section, r.text FROM '{out_dir}/radiology_sections.parquet' r
         JOIN '{out_dir}/cohort.parquet' c USING (subject_id)
         WHERE r.section IN ({rad}) AND r.charttime < c.admittime + INTERVAL {RADIOLOGY_HOURS} HOUR""").df()
+    hpi = rows.section == 'hpi'
+    rows.loc[hpi, 'text'] = rows.text[hpi].map(strip_ros)
+    return rows
+
+
+def strip_ros(text):
+    # The review of systems lists denied symptoms; ConText's negation scope ends partway through such lists,
+    # and the list's use changed over the years.
+    while m := ROS.search(text):
+        end = BLANK.search(text, m.start())
+        head, tail = text[:m.start()].rstrip('\n'), text[end.end():].lstrip('\n') if end else ''
+        text = f'{head}\n\n{tail}' if head and tail else head or tail
+    return text
 
 
 def extract(nlp, rows, batch_size=64):
