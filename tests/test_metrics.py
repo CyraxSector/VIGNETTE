@@ -157,3 +157,24 @@ def test_icd_subtype_grouping():
 def test_theta_features_drop_reference_and_scale():
     theta = np.array([[0.5, 0.3, 0.2], [0.1, 0.1, 0.8]])
     assert np.allclose(theta_features(theta, 0), [[3, 2], [1, 8]])
+
+
+def test_token_labels(tmp_path):
+    from harness import token_labels
+    maps, hosp = tmp_path / 'maps', tmp_path / 'hosp'
+    (maps / 'umls_subset').mkdir(parents=True)
+    hosp.mkdir()
+    pd.DataFrame({'phecode': ['401'], 'phenotype': ['Hypertension']}).to_csv(maps / 'phecode_definitions1.2.csv', index=False)
+    pd.DataFrame({'icd10_category': ['Z74'], 'description': ['Care-provider dependency'], 'points': [1.1]}).to_csv(
+        maps / 'hfrs_gilbert2018_tableA2.csv', index=False)
+    pd.DataFrame({'itemid': [50912], 'label': ['Creatinine'], 'fluid': ['Blood']}).to_csv(
+        hosp / 'd_labitems.csv.gz', index=False, compression='gzip')
+    pd.DataFrame({'cui': ['C9000001', 'C9000002'], 'name': ['Delirium', 'Fall']}).to_csv(
+        maps / 'umls_subset' / 'names.csv', index=False)
+    vocab = ['phe:401', 'hfrs:Z74', 'lab:50912_(3)', 'rx:insulin', 'dx:delirium', 'note:C9000001', 'note:C9999999',
+             'note:C9000002+1']
+    groups = {'note:C9000002+1': ['note:C9000002', 'rx:aspirin']}
+    assert token_labels(vocab, groups, str(maps), str(hosp)) == {
+        'phe:401': 'Hypertension', 'hfrs:Z74': 'Care-provider dependency', 'lab:50912_(3)': 'Creatinine (Blood) z-bin (3)',
+        'rx:insulin': 'insulin', 'dx:delirium': 'Delirium', 'note:C9000001': 'Delirium (note)',
+        'note:C9999999': 'C9999999 (note)', 'note:C9000002+1': 'Fall (note) (+1)'}

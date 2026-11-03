@@ -128,6 +128,9 @@ def token_labels(vocab, groups, maps, hosp):
     labs = {r.itemid: f'{r.label} ({r.fluid})' for r in labs.itertuples()}
     fixed = {'goc:dnr': 'Do not resuscitate', 'goc:palliative': 'Palliative care', 'hfrs:falls': 'Falls (W00-W19)',
              'dx:delirium': 'Delirium'}
+    # UMLS preferred names written by note_concepts.py
+    path = f'{maps}/umls_subset/names.csv'
+    umls = pd.read_csv(path, dtype=str).set_index('cui').name.fillna('') if os.path.exists(path) else pd.Series(dtype=str)
 
     def one(t):
         kind, code = t.split(':', 1)
@@ -140,6 +143,8 @@ def token_labels(vocab, groups, maps, hosp):
         if kind == 'lab':
             item, z = code.split('_', 1)
             return f'{labs.get(int(item), item)} z-bin {z}'
+        if kind == 'note':
+            return f'{umls.get(code) or code} (note)'
         return code
 
     return {t: (one(groups[t][0]) + f' (+{len(groups[t]) - 1})' if t in groups else one(t)) for t in vocab}
