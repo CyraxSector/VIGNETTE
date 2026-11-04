@@ -1,0 +1,222 @@
+"""
+Train the VIGNETTE topic model.
+"""
+import argparse
+import copy
+import itertools
+import json
+import os
+import pickle
+import sys
+import time
+import traceback
+
+import duckdb
+import numpy as np
+import pandas as pd
+import torch
+
+from topic_model import Encoder, TopicModel, completion_score, completion_split, pad, token_types
+
+SPLITS = ['train', 'validation', 'test', 'temporal_test']
+DEFAULTS = {'encoder': 'gat', 'decoder': 'mixture', 'dim': 128, 'heads': 4, 'layers': 2, 'dropout': 0.1,
+            'mask_rate': 0.1, 'lr': 2e-3, 'batch_size': 256, 'max_epochs': 200, 'patience': 10, 'warmup': 20,
+            'clip': 5.0, 'completion_frac': 0.2, 'completion_seed': 0}
+GRID = {'lr': [1e-3, 2e-3], 'dropout': [0.1, 0.3], 'mask_rate': [0.1, 0.25]}
+GRID_T = 8
+CHUNK = 512
+
+
+def default_device():
+    if os.environ.get('VIGNETTE_DEVICE'):
+        return os.environ['VIGNETTE_DEVICE']
+    if torch.cuda.is_available():
+        return 'cuda'
+    return 'mps' if torch.backends.mps.is_available() else 'cpu'
+
+
+def build(cfg, vocab, t, knowledge=None):
+    enc = Encoder(token_types(vocab), cfg['encoder'], cfg['dim'], cfg['heads'], cfg['layers'], cfg['dropout'],
+                  mask_rate=cfg['mask_rate'], knowledge=knowledge)
+    return TopicModel(enc, len(vocab), t, cfg['dim'], cfg['decoder'])
+
+
+def trim(tokens, mask, idx):
+    # Tokens are left-aligned by pad(), so a batch only needs its own longest patient
+    tok, m = tokens[idx], mask[idx]
+    length = max(int(m.sum(1).max()), 1)
+    return tok[:, :length], m[:, :length]
+
+
+def chunked_completion(model, tokens, mask, hidden):
+    total = n = 0.0
+    for i in range(0, len(tokens), CHUNK):
+        idx = torch.arange(i, min(i + CHUNK, len(tokens)), device=tokens.device)
+        k = float(hidden[idx].sum())
+        if k:
+            tok, m = trim(tokens, mask, idx)
+            total += completion_score(model, tok, m, hidden[idx][:, :tok.shape[1]]) * k
+            n += k
+    return total / n
+
+
+def fit(x_train, vocab, t, cfg, seed=0, x_val=None, steps=None, device='cpu', knowledge=None):
+    # With x_val: early stopping on the validation completion score, the best epoch chosen once the KL weight is 1.
+    if (x_val is None) == (steps is None):
+        raise ValueError('give either x_val (early stopping) or steps (fixed length)')
+    torch.manual_seed(seed)
+    model = build(cfg, vocab, t, knowledge).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg['lr'])
+    tokens, mask = (a.to(device) for a in pad(x_train))
+    if x_val is not None:
+        val_tokens, val_mask = (a.to(device) for a in pad(x_val))
+        hidden = completion_split(val_mask, cfg['completion_frac'], cfg['completion_seed'])
+    gen = torch.Generator().manual_seed(seed)
+    history, best, state, step, start = [], None, None, 0, time.time()
+    for epoch in range(1, cfg['max_epochs'] + 1):
+        weight = min(1.0, epoch / cfg['warmup'])
+        model.train()
+        sums = torch.zeros(2, device=device)
+        for idx in torch.randperm(len(tokens), generator=gen).split(cfg['batch_size']):
+            tok, m = trim(tokens, mask, idx.to(device))
+            recon, kl = model(tok, m)
+            loss = (recon + weight * kl).mean()
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg['clip'])
+            opt.step()
+            sums += torch.stack([recon.detach().sum(), kl.detach().sum()])
+            step += 1
+            if steps is not None and step >= steps:
+                break
+        row = {'epoch': epoch, 'steps': step, 'kl_weight': weight, 'recon_per_patient': float(sums[0]) / len(tokens),
+               'kl_per_patient': float(sums[1]) / len(tokens), 'seconds': round(time.time() - start, 1)}
+        history.append(row)
+        if steps is not None:
+            if step >= steps:
+                break
+            continue
+        row['val_completion'] = chunked_completion(model, val_tokens, val_mask, hidden)
+        if weight < 1.0:
+            continue
+        if best is None or row['val_completion'] > best['val_completion']:
+            best, state = dict(row), copy.deepcopy(model.state_dict())
+        elif epoch - best['epoch'] >= cfg['patience']:
+            break
+    if steps is None:
+        if best is None:
+            best, state = dict(history[-1]), model.state_dict()
+        model.load_state_dict(state)
+    return model.eval(), {'history': history, 'best': best, 'steps': step}
+
+
+@torch.no_grad()
+def infer(model, x, device):
+    tokens, mask = (a.to(device) for a in pad(x))
+    out = [model.theta(*trim(tokens, mask, idx)) for idx in torch.arange(len(tokens), device=device).split(CHUNK)]
+    return torch.cat(out).cpu().numpy()
+
+
+def admissibility(model, theta_val):
+    beta = model.beta.cpu().numpy()
+    unit = beta / np.linalg.norm(beta, axis=1, keepdims=True)
+    sim = unit @ unit.T
+    np.fill_diagonal(sim, 0)
+    return {'min_mean_theta': round(float(theta_val.mean(0).min()), 4), 'max_topic_cosine': round(float(sim.max()), 3),
+            'theta_admissible': bool(theta_val.mean(0).min() >= 0.01)}
+
+
+def load(data_dir):
+    x, ids = {}, {}
+    for s in SPLITS:
+        if os.path.exists(f'{data_dir}/{s}_csr.pkl'):
+            with open(f'{data_dir}/{s}_csr.pkl', 'rb') as f:
+                x[s] = pickle.load(f)[0].tocsr()
+            with open(f'{data_dir}/{s}_ids.pkl', 'rb') as f:
+                ids[s] = np.asarray(pickle.load(f))
+    with open(f'{data_dir}/vocab.json') as f:
+        vocab = json.load(f)
+    return x, ids, vocab
+
+
+def write_parquet(df, path):
+    duckdb.register('out_df', df)
+    duckdb.sql(f"COPY out_df TO '{path}' (FORMAT parquet)")
+    duckdb.unregister('out_df')
+
+
+def save_run(out_dir, model, info, cfg, t, seed, x, ids, vocab, device):
+    # Method output of theta for every patient and beta per topic
+    os.makedirs(out_dir, exist_ok=True)
+    torch.save(model.state_dict(), f'{out_dir}/model.pt')
+    with open(f'{out_dir}/run.json', 'w') as f:
+        json.dump({'config': cfg, 't': t, 'seed': seed, **info}, f, indent=2)
+    theta = pd.concat([pd.DataFrame(infer(model, x[s], device), columns=[f'theta_{i}' for i in range(t)])
+                       .assign(subject_id=ids[s]) for s in x], ignore_index=True)
+    write_parquet(theta[['subject_id'] + [f'theta_{i}' for i in range(t)]], f'{out_dir}/theta.parquet')
+    topics = pd.DataFrame(model.beta.cpu().numpy().T, columns=[f'beta_{i}' for i in range(t)])
+    topics.insert(0, 'token', vocab)
+    write_parquet(topics, f'{out_dir}/topics.parquet')
+
+
+def grid(x, vocab, base, device, knowledge=None):
+    rows = []
+    for lr, dropout, mask_rate in itertools.product(GRID['lr'], GRID['dropout'], GRID['mask_rate']):
+        cfg = {**base, 'lr': lr, 'dropout': dropout, 'mask_rate': mask_rate}
+        model, info = fit(x['train'], vocab, GRID_T, cfg, seed=0, x_val=x['validation'], device=device,
+                          knowledge=knowledge)
+        row = {'lr': lr, 'dropout': dropout, 'mask_rate': mask_rate, 'val_completion': info['best']['val_completion'],
+               'best_epoch': info['best']['epoch'], 'epochs_run': len(info['history']),
+               'seconds': info['history'][-1]['seconds'], **admissibility(model, infer(model, x['validation'], device))}
+        print(json.dumps(row), flush=True)
+        rows.append(row)
+    best = max(rows, key=lambda r: r['val_completion'])
+    return {'t': GRID_T, 'runs': rows, 'selected': {k: best[k] for k in GRID},
+            'decoder_fallback_needed': not any(r['theta_admissible'] for r in rows)}
+
+
+def main(argv=None):
+    home = os.path.expanduser('~/data/mimic/derived')
+    parser = argparse.ArgumentParser(description='Train the VIGNETTE topic model')
+    parser.add_argument('--data_dir', type=str, default=f'{home}/vignette_abnlab_rx24_notes')
+    parser.add_argument('--out_dir', type=str, required=True)
+    parser.add_argument('--config', type=str, help='JSON file overriding DEFAULTS')
+    parser.add_argument('--knowledge', type=str, help='.npy V x V boolean adjacency (gat_knowledge only)')
+    parser.add_argument('--t', type=int, help='number of topics (single run)')
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--grid', action='store_true', help=f'hyperparameter grid at T={GRID_T}, seed 0')
+    parser.add_argument('--device', type=str, default=default_device())
+    args = parser.parse_args(argv)
+    cfg = dict(DEFAULTS)
+    if args.config:
+        with open(args.config) as f:
+            extra = json.load(f)
+        unknown = set(extra) - set(DEFAULTS)
+        if unknown:
+            raise ValueError(f'unknown config keys: {sorted(unknown)}')
+        cfg.update(extra)
+    knowledge = np.load(args.knowledge) if args.knowledge else None
+    x, ids, vocab = load(args.data_dir)
+    os.makedirs(args.out_dir, exist_ok=True)
+    if args.grid:
+        result = grid(x, vocab, cfg, args.device, knowledge)
+        with open(f'{args.out_dir}/grid.json', 'w') as f:
+            json.dump({'base_config': cfg, **result}, f, indent=2)
+        print(f"selected {result['selected']}; decoder fallback needed: {result['decoder_fallback_needed']}")
+        return
+    if args.t is None:
+        parser.error('--t is required without --grid')
+    model, info = fit(x['train'], vocab, args.t, cfg, seed=args.seed, x_val=x['validation'], device=args.device,
+                      knowledge=knowledge)
+    save_run(args.out_dir, model, info, cfg, args.t, args.seed, x, ids, vocab, args.device)
+    print(f"T={args.t} seed={args.seed}: best epoch {info['best']['epoch']}, validation completion "
+          f"{info['best']['val_completion']:.4f}, {info['history'][-1]['seconds']} s")
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as e:
+        tb = traceback.extract_tb(e.__traceback__)
+        print('ERROR', type(e).__name__, ' '.join(f'{os.path.basename(f.filename)}:{f.lineno}' for f in tb[-3:]))
+        sys.exit(1)
