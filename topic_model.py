@@ -47,3 +47,93 @@ class GATLayer(nn.Module):
 def complete_graph(mask):
     # mask: B x L (bool), real tokens; every real token attends to every real token, itself included
     return mask.unsqueeze(2) & mask.unsqueeze(1)
+
+
+TYPES = ['phe', 'lab', 'rx', 'note', 'hfrs', 'goc', 'dx']
+ENCODERS = ['ff', 'gat', 'gat_residual', 'gat_knowledge']
+
+
+def token_types(vocab):
+    # Type id per embedding index; index 0 is padding
+    prefixes = [t.split(':', 1)[0] for t in vocab]
+    unknown = sorted(set(prefixes) - set(TYPES))
+    if unknown:
+        raise ValueError(f'unknown token types: {unknown}')
+    return torch.tensor([0] + [TYPES.index(p) + 1 for p in prefixes])
+
+
+def pad(x):
+    # Rows of a binary CSR matrix -> B x L token indices (vocabulary index + 1; 0 is padding) and mask
+    lengths = np.diff(x.indptr)
+    tokens = torch.zeros(x.shape[0], max(int(lengths.max(initial=0)), 1), dtype=torch.long)
+    for b in range(x.shape[0]):
+        row = x.indices[x.indptr[b]:x.indptr[b + 1]]
+        tokens[b, :len(row)] = torch.from_numpy(row.astype(np.int64)) + 1
+    return tokens, tokens > 0
+
+
+def drop_tokens(mask, rate):
+    # Hide each token with probability `rate`, keeping at least one token for every patient that has any
+    keep = mask & (torch.rand(mask.shape, device=mask.device) >= rate)
+    empty = mask.any(1) & ~keep.any(1)
+    if empty.any():
+        r = torch.rand(mask.shape, device=mask.device).masked_fill(~mask, -1.0)
+        keep[empty, r[empty].argmax(1)] = True
+    return keep
+
+
+def with_readout(adj, mask):
+    # Prepend the readout node at position 0: it attends to every token and every token attends to it
+    b, l = mask.shape
+    full = torch.zeros(b, l + 1, l + 1, dtype=torch.bool, device=mask.device)
+    full[:, 1:, 1:] = adj
+    full[:, 0, 0] = True
+    full[:, 0, 1:] = mask
+    full[:, 1:, 0] = mask
+    return full
+
+
+class Encoder(nn.Module):
+    def __init__(self, types, kind='gat', dim=128, heads=4, layers=2, dropout=0.1, alpha=0.1, mask_rate=0.0,
+                 knowledge=None):
+        super().__init__()
+        if kind not in ENCODERS:
+            raise ValueError(f'unknown encoder: {kind}')
+        if (kind == 'gat_knowledge') != (knowledge is not None):
+            raise ValueError('knowledge edges are required for gat_knowledge and used only there')
+        self.kind, self.mask_rate = kind, mask_rate
+        self.register_buffer('types', types)
+        self.embed = nn.Embedding(len(types), dim, padding_idx=0)
+        self.type_embed = nn.Embedding(len(TYPES) + 1, dim, padding_idx=0)
+        if kind == 'ff':
+            self.mlp = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Dropout(dropout), nn.Linear(dim, dim))
+        else:
+            self.readout = nn.Parameter(torch.empty(dim))
+            nn.init.normal_(self.readout, std=dim ** -0.5)
+            self.layers = nn.ModuleList([GATLayer(dim, heads, dropout, alpha, residual=kind == 'gat_residual')
+                                         for _ in range(layers)])
+        if knowledge is not None:
+            pad_k = torch.zeros(len(types), len(types), dtype=torch.bool)
+            pad_k[1:, 1:] = torch.as_tensor(knowledge, dtype=torch.bool)
+            self.register_buffer('knowledge', pad_k)
+
+    def graph(self, tokens, mask):
+        adj = complete_graph(mask)
+        if self.kind == 'gat_knowledge':
+            eye = torch.eye(mask.shape[1], dtype=torch.bool, device=mask.device)
+            adj = adj & (self.knowledge[tokens.unsqueeze(2), tokens.unsqueeze(1)] | eye)
+        return with_readout(adj, mask)
+
+    def forward(self, tokens, mask):
+        if self.training and self.mask_rate > 0:
+            mask = drop_tokens(mask, self.mask_rate)
+        tokens = tokens * mask
+        h = self.embed(tokens) + self.type_embed(self.types[tokens])
+        if self.kind == 'ff':
+            m = mask.unsqueeze(-1).float()
+            return self.mlp((h * m).sum(1) / m.sum(1).clamp(min=1.0))
+        h = torch.cat([self.readout.expand(h.shape[0], 1, -1), h], dim=1)
+        adj = self.graph(tokens, mask)
+        for layer in self.layers:
+            h = layer(h, adj)
+        return h[:, 0]
