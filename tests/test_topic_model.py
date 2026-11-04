@@ -1,5 +1,5 @@
 """
-Batched GAT layer and encoders of the VIGNETTE topic model on random tensors (no real patient data).
+Batched GAT layer, encoders, prior and decoders of the VIGNETTE topic model on random tensors (no real patient data).
 """
 import os
 
@@ -11,7 +11,8 @@ import torch
 from scipy.sparse import csr_matrix
 
 from model import GraphLayer
-from topic_model import ENCODERS, Encoder, GATLayer, complete_graph, drop_tokens, pad, token_types, with_readout
+from topic_model import (DECODERS, ENCODERS, Encoder, GATLayer, TopicModel, complete_graph, completion_score,
+                         completion_split, dirichlet_laplace, drop_tokens, gaussian_kl, pad, token_types, with_readout)
 
 D, N = 16, 20
 VOCAB = [f'phe:{i}' for i in range(8)] + [f'lab:{i}' for i in range(6)] + [f'note:C{i:07d}' for i in range(6)]
@@ -256,3 +257,154 @@ def test_feed_forward_is_mlp_of_mean_embedding():
             mean = (enc.embed(t) + enc.type_embed(enc.types[t])).mean(0)
             torch.testing.assert_close(out[b], enc.mlp(mean))
         torch.testing.assert_close(out[0], enc.mlp(torch.zeros(D)), msg='an empty patient is the zero vector')
+
+
+# ---------- prior, decoders and ELBO
+
+T = 4
+
+
+def topic_model(decoder='mixture', kind='gat', seed=0, **kw):
+    enc = encoder(kind, seed=seed, **kw)
+    torch.manual_seed(seed)
+    return TopicModel(enc, len(VOCAB), T, dim=D, decoder=decoder).eval()
+
+
+def test_dirichlet_laplace():
+    mu, var = dirichlet_laplace(torch.full((5,), 0.2))
+    torch.testing.assert_close(mu, torch.zeros(5))
+    torch.testing.assert_close(var, torch.full((5,), 4.0), msg='symmetric alpha = 1/T gives variance T - 1')
+    alpha = torch.tensor([0.5, 1.0, 2.0])
+    mu, var = dirichlet_laplace(alpha)
+    k = 3
+    for i in range(k):
+        assert abs(mu[i] - (alpha[i].log() - alpha.log().mean())) < 1e-6
+        assert abs(var[i] - ((1 / alpha[i]) * (1 - 2 / k) + (1 / alpha).sum() / k ** 2)) < 1e-6
+
+
+def test_gaussian_kl_matches_torch():
+    mu, logvar = torch.randn(3, T), torch.randn(3, T)
+    pm, pv = torch.randn(T), torch.rand(T) + 0.5
+    q = torch.distributions.Normal(mu, (0.5 * logvar).exp())
+    p = torch.distributions.Normal(pm, pv.sqrt())
+    torch.testing.assert_close(gaussian_kl(mu, logvar, pm, pv), torch.distributions.kl_divergence(q, p).sum(-1))
+    assert gaussian_kl(pm.expand(2, T), pv.log().expand(2, T), pm, pv).abs().max() < 1e-6
+
+
+@pytest.mark.parametrize('decoder', DECODERS)
+def test_theta_and_beta_are_distributions(decoder):
+    m = topic_model(decoder)
+    tokens, mask = pad(random_patients())
+    theta = m.theta(tokens, mask)
+    assert theta.shape == (tokens.shape[0], T) and torch.isfinite(theta).all()
+    torch.testing.assert_close(theta.sum(1), torch.ones(tokens.shape[0]))
+    assert m.beta.shape == (T, len(VOCAB))
+    torch.testing.assert_close(m.beta.sum(1), torch.ones(T))
+    with torch.no_grad():
+        logp = m.token_log_probs(torch.randn(3, T))
+    torch.testing.assert_close(logp.exp().sum(1), torch.ones(3), msg='p(w | theta) sums to 1 over the vocabulary')
+
+
+def test_mixture_decoder_is_lda_likelihood():
+    m = topic_model('mixture')
+    z = torch.randn(3, T)
+    with torch.no_grad():
+        expected = (torch.softmax(z, 1) @ m.beta).log()
+        torch.testing.assert_close(m.token_log_probs(z), expected)
+
+
+def test_prodlda_decoder():
+    m = topic_model('prodlda')
+    z = torch.randn(3, T)
+    with torch.no_grad():
+        torch.testing.assert_close(m.token_log_probs(z), torch.log_softmax(torch.softmax(z, 1) @ m.topic_logits, 1))
+
+
+@pytest.mark.parametrize('decoder', DECODERS)
+def test_reconstruction_sums_over_the_patient_tokens(decoder):
+    m = topic_model(decoder)
+    x = random_patients()
+    tokens, mask = pad(x)
+    with torch.no_grad():
+        recon, kl = m(tokens, mask)
+        mu, logvar = m.posterior(tokens, mask)
+        logp = m.token_log_probs(mu)
+    for b in range(x.shape[0]):
+        expected = -logp[b, x[b].indices].sum()
+        torch.testing.assert_close(recon[b], expected)
+    assert recon[0] == 0, 'an empty patient has no reconstruction term'
+    torch.testing.assert_close(kl, gaussian_kl(mu, logvar, m.prior_mu, m.prior_var))
+    assert (kl >= 0).all()
+
+
+def test_masked_tokens_are_still_reconstructed():
+    # With uniform topics every token costs log V whatever theta is, so the term counts the tokens reconstructed;
+    # the encoder sees a single token per patient (mask_rate = 1) but all of them must be reconstructed
+    m = topic_model('mixture', mask_rate=1.0).train()
+    with torch.no_grad():
+        m.topic_logits.zero_()
+    tokens, mask = pad(random_patients())
+    recon, _ = m(tokens, mask)
+    torch.testing.assert_close(recon, mask.sum(1).float() * np.log(len(VOCAB)))
+
+
+def test_sampling_only_in_training():
+    m = topic_model()
+    tokens, mask = pad(random_patients())
+    with torch.no_grad():
+        a, b = m(tokens, mask)[0], m(tokens, mask)[0]
+        torch.testing.assert_close(a, b, msg='z = mu at inference')
+        m.train()
+        c = m(tokens, mask)[0]
+    assert not torch.allclose(a[2:], c[2:])
+
+
+@pytest.mark.parametrize('decoder', DECODERS)
+def test_elbo_gradients(decoder):
+    m = topic_model(decoder).train()
+    tokens, mask = pad(random_patients())
+    recon, kl = m(tokens, mask)
+    (recon + kl).mean().backward()
+    assert m.topic_logits.grad.abs().sum() > 0 and m.mu.weight.grad.abs().sum() > 0
+    assert all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None)
+
+
+def test_completion_split():
+    torch.manual_seed(0)
+    mask = torch.rand(500, 30) < 0.5
+    mask[0], mask[1] = False, False
+    mask[1, 4] = True
+    hidden = completion_split(mask, 0.2, seed=7)
+    n = mask.sum(1)
+    assert not (hidden & ~mask).any()
+    assert hidden[0].sum() == 0 and hidden[1].sum() == 0, 'patients with fewer than two tokens hide nothing'
+    many = n >= 2
+    assert (hidden[many].sum(1) >= 1).all() and ((mask & ~hidden)[many].sum(1) >= 1).all()
+    assert torch.equal(hidden.sum(1)[many], (0.2 * n[many]).round().clamp(min=1).minimum(n[many] - 1).long())
+    assert torch.equal(hidden, completion_split(mask, 0.2, seed=7)), 'the split is fixed by its seed'
+    assert not torch.equal(hidden, completion_split(mask, 0.2, seed=8))
+
+
+def test_completion_score():
+    m = topic_model().train()
+    x = random_patients(n=20)
+    tokens, mask = pad(x)
+    hidden = completion_split(mask, 0.3)
+    score = completion_score(m, tokens, mask, hidden)
+    assert m.training, 'the model mode is restored'
+    m.eval()
+    with torch.no_grad():
+        mu, _ = m.posterior(tokens, mask & ~hidden)
+        logp = m.token_log_probs(mu)
+    expected = np.mean([v for b in range(20) for v in logp[b, tokens[b][hidden[b]] - 1].tolist()])
+    assert abs(score - expected) < 1e-5
+    assert score < 0
+
+
+def test_completion_split_keeps_an_observed_token():
+    mask = torch.zeros(3, 4, dtype=torch.bool)
+    mask[0, :2] = True
+    mask[1, :3] = True
+    mask[2, :] = True
+    hidden = completion_split(mask, 0.9)
+    assert hidden.sum(1).tolist() == [1, 2, 3], 'at most n - 1 hidden even when frac * n rounds to n'

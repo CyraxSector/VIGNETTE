@@ -137,3 +137,83 @@ class Encoder(nn.Module):
         for layer in self.layers:
             h = layer(h, adj)
         return h[:, 0]
+
+
+DECODERS = ['mixture', 'prodlda']
+
+
+def dirichlet_laplace(alpha):
+    # Logistic-normal approximation of Dirichlet(alpha) in the softmax basis (Srivastava & Sutton, 2017)
+    alpha = torch.as_tensor(alpha, dtype=torch.float32)
+    k = len(alpha)
+    mu = alpha.log() - alpha.log().mean()
+    var = (1.0 / alpha) * (1 - 2.0 / k) + (1.0 / alpha).sum() / k ** 2
+    return mu, var
+
+
+def gaussian_kl(mu, logvar, prior_mu, prior_var):
+    # KL(N(mu, diag exp(logvar)) || N(prior_mu, diag prior_var)), one value per row
+    return 0.5 * ((logvar.exp() + (mu - prior_mu) ** 2) / prior_var - 1 + prior_var.log() - logvar).sum(-1)
+
+
+class TopicModel(nn.Module):
+    # Logistic-normal prior with alpha = 1/T, amortised Gaussian posterior and a mixture (LDA) or ProdLDA decoder
+    def __init__(self, encoder, n_tokens, n_topics, dim=128, decoder='mixture'):
+        super().__init__()
+        if decoder not in DECODERS:
+            raise ValueError(f'unknown decoder: {decoder}')
+        self.encoder, self.decoder, self.t = encoder, decoder, n_topics
+        self.mu = nn.Linear(dim, n_topics)
+        self.logvar = nn.Linear(dim, n_topics)
+        self.topic_logits = nn.Parameter(torch.randn(n_topics, n_tokens) * 0.01)
+        prior_mu, prior_var = dirichlet_laplace(torch.full((n_topics,), 1.0 / n_topics))
+        self.register_buffer('prior_mu', prior_mu)
+        self.register_buffer('prior_var', prior_var)
+
+    def posterior(self, tokens, mask):
+        h = self.encoder(tokens, mask)
+        return self.mu(h), self.logvar(h)
+
+    def token_log_probs(self, z):
+        # B x V: log p(w | theta) for every vocabulary token
+        if self.decoder == 'mixture':
+            log_beta = F.log_softmax(self.topic_logits, dim=1)
+            return torch.logsumexp(F.log_softmax(z, dim=1).unsqueeze(2) + log_beta.unsqueeze(0), dim=1)
+        return F.log_softmax(F.softmax(z, dim=1) @ self.topic_logits, dim=1)
+
+    def forward(self, tokens, mask):
+        # Per-patient reconstruction of every token in the set (masked ones included) and KL to the prior
+        mu, logvar = self.posterior(tokens, mask)
+        z = mu + torch.randn_like(mu) * (0.5 * logvar).exp() if self.training else mu
+        logp = self.token_log_probs(z).gather(1, (tokens - 1).clamp(min=0))
+        recon = -(logp * mask).sum(1)
+        return recon, gaussian_kl(mu, logvar, self.prior_mu, self.prior_var)
+
+    @torch.no_grad()
+    def theta(self, tokens, mask):
+        return F.softmax(self.posterior(tokens, mask)[0], dim=1)
+
+    @property
+    def beta(self):
+        return F.softmax(self.topic_logits, dim=1).detach()
+
+
+def completion_split(mask, frac=0.2, seed=0):
+    # Fixed hidden subset per patient: round(frac * n) tokens, at least one hidden and one observed when n >= 2
+    g = torch.Generator().manual_seed(seed)
+    r = torch.rand(mask.shape, generator=g).masked_fill(~mask.cpu(), 2.0)
+    n = mask.sum(1).cpu()
+    k = torch.where(n >= 2, (frac * n).round().clamp(min=1).long().minimum(n - 1), torch.zeros_like(n))
+    rank = r.argsort(1).argsort(1)
+    return (rank < k.unsqueeze(1)).to(mask.device) & mask
+
+
+@torch.no_grad()
+def completion_score(model, tokens, mask, hidden):
+    # Mean log p(w | theta) over hidden tokens, theta inferred from the observed ones (design note 3.5)
+    was = model.training
+    model.eval()
+    mu, _ = model.posterior(tokens, mask & ~hidden)
+    logp = model.token_log_probs(mu).gather(1, (tokens - 1).clamp(min=0))
+    model.train(was)
+    return float((logp * hidden).sum() / hidden.sum())
