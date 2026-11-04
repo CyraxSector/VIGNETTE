@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 for sub in ['cohort', 'evaluate']:
     sys.path.insert(0, os.path.join(ROOT, sub))
 
