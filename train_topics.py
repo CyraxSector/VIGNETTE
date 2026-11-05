@@ -73,7 +73,8 @@ def fit(x_train, vocab, t, cfg, seed=0, x_val=None, steps=None, device='cpu', kn
         hidden = completion_split(val_mask, cfg['completion_frac'], cfg['completion_seed'])
     gen = torch.Generator().manual_seed(seed)
     history, best, state, step, start = [], None, None, 0, time.time()
-    for epoch in range(1, cfg['max_epochs'] + 1):
+    # With fixed steps only the step count ends training: a small split has fewer batches per epoch
+    for epoch in itertools.count(1) if steps is not None else range(1, cfg['max_epochs'] + 1):
         weight = min(1.0, epoch / cfg['warmup'])
         model.train()
         sums = torch.zeros(2, device=device)
@@ -117,8 +118,7 @@ def infer(model, x, device):
     return torch.cat(out).cpu().numpy()
 
 
-def admissibility(model, theta_val):
-    beta = model.beta.cpu().numpy()
+def admissibility(beta, theta_val):
     unit = beta / np.linalg.norm(beta, axis=1, keepdims=True)
     sim = unit @ unit.T
     np.fill_diagonal(sim, 0)
@@ -127,13 +127,15 @@ def admissibility(model, theta_val):
 
 
 def load(data_dir):
+    # Subject ids are optional: the bundle copied to the cluster leaves them out (outputs keep split and row)
     x, ids = {}, {}
     for s in SPLITS:
         if os.path.exists(f'{data_dir}/{s}_csr.pkl'):
             with open(f'{data_dir}/{s}_csr.pkl', 'rb') as f:
                 x[s] = pickle.load(f)[0].tocsr()
-            with open(f'{data_dir}/{s}_ids.pkl', 'rb') as f:
-                ids[s] = np.asarray(pickle.load(f))
+            if os.path.exists(f'{data_dir}/{s}_ids.pkl'):
+                with open(f'{data_dir}/{s}_ids.pkl', 'rb') as f:
+                    ids[s] = np.asarray(pickle.load(f))
     with open(f'{data_dir}/vocab.json') as f:
         vocab = json.load(f)
     return x, ids, vocab
@@ -145,18 +147,46 @@ def write_parquet(df, path):
     duckdb.unregister('out_df')
 
 
-def save_run(out_dir, model, info, cfg, t, seed, x, ids, vocab, device):
-    # Method output of theta for every patient and beta per topic
+def save_run(out_dir, model, info, cfg, t, seed, x, ids, vocab, device, extra=None):
+    # Method output of theta for every patient and beta per topic; run.json is written last and marks a finished run
     os.makedirs(out_dir, exist_ok=True)
     torch.save(model.state_dict(), f'{out_dir}/model.pt')
-    with open(f'{out_dir}/run.json', 'w') as f:
-        json.dump({'config': cfg, 't': t, 'seed': seed, **info}, f, indent=2)
-    theta = pd.concat([pd.DataFrame(infer(model, x[s], device), columns=[f'theta_{i}' for i in range(t)])
-                       .assign(subject_id=ids[s]) for s in x], ignore_index=True)
-    write_parquet(theta[['subject_id'] + [f'theta_{i}' for i in range(t)]], f'{out_dir}/theta.parquet')
+    cols = [f'theta_{i}' for i in range(t)]
+    parts = []
+    for s in x:
+        df = pd.DataFrame(infer(model, x[s], device), columns=cols)
+        df.insert(0, 'row', np.arange(x[s].shape[0]))
+        df.insert(0, 'split', s)
+        if s in ids:
+            df.insert(0, 'subject_id', ids[s])
+        parts.append(df)
+    write_parquet(pd.concat(parts, ignore_index=True), f'{out_dir}/theta.parquet')
     topics = pd.DataFrame(model.beta.cpu().numpy().T, columns=[f'beta_{i}' for i in range(t)])
     topics.insert(0, 'token', vocab)
     write_parquet(topics, f'{out_dir}/topics.parquet')
+    with open(f'{out_dir}/run.json', 'w') as f:
+        json.dump({'config': cfg, 't': t, 'seed': seed, **(extra or {}), **info}, f, indent=2)
+
+
+def run_task(entry, bundle_dir, runs_dir, device):
+    # One manifest entry: {name, data, config, t, seed, train_split, steps}; steps = None means early stopping
+    out_dir = os.path.join(runs_dir, entry['name'])
+    if os.path.exists(f'{out_dir}/run.json'):
+        print(f"{entry['name']}: already finished, skipped")
+        return
+    cfg = {**DEFAULTS, **entry.get('config', {})}
+    unknown = set(cfg) - set(DEFAULTS)
+    if unknown:
+        raise ValueError(f'unknown config keys: {sorted(unknown)}')
+    x, ids, vocab = load(os.path.join(bundle_dir, entry['data']))
+    split, steps = entry.get('train_split', 'train'), entry.get('steps')
+    if steps is None:
+        model, info = fit(x[split], vocab, entry['t'], cfg, seed=entry['seed'], x_val=x['validation'], device=device)
+    else:
+        model, info = fit(x[split], vocab, entry['t'], cfg, seed=entry['seed'], steps=steps, device=device)
+    save_run(out_dir, model, info, cfg, entry['t'], entry['seed'], x, ids, vocab, device,
+             extra={'name': entry['name'], 'data': entry['data'], 'train_split': split, 'device': device})
+    print(f"{entry['name']}: {info['steps']} steps, {len(info['history'])} epochs, {info['history'][-1]['seconds']} s")
 
 
 def grid(x, vocab, base, device, knowledge=None):
@@ -167,7 +197,8 @@ def grid(x, vocab, base, device, knowledge=None):
                           knowledge=knowledge)
         row = {'lr': lr, 'dropout': dropout, 'mask_rate': mask_rate, 'val_completion': info['best']['val_completion'],
                'best_epoch': info['best']['epoch'], 'epochs_run': len(info['history']),
-               'seconds': info['history'][-1]['seconds'], **admissibility(model, infer(model, x['validation'], device))}
+               'seconds': info['history'][-1]['seconds'],
+               **admissibility(model.beta.cpu().numpy(), infer(model, x['validation'], device))}
         print(json.dumps(row), flush=True)
         rows.append(row)
     best = max(rows, key=lambda r: r['val_completion'])
@@ -179,14 +210,28 @@ def main(argv=None):
     home = os.path.expanduser('~/data/mimic/derived')
     parser = argparse.ArgumentParser(description='Train the VIGNETTE topic model')
     parser.add_argument('--data_dir', type=str, default=f'{home}/vignette_abnlab_rx24_notes')
-    parser.add_argument('--out_dir', type=str, required=True)
+    parser.add_argument('--out_dir', type=str, help='output directory (single run or grid)')
     parser.add_argument('--config', type=str, help='JSON file overriding DEFAULTS')
     parser.add_argument('--knowledge', type=str, help='.npy V x V boolean adjacency (gat_knowledge only)')
     parser.add_argument('--t', type=int, help='number of topics (single run)')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--grid', action='store_true', help=f'hyperparameter grid at T={GRID_T}, seed 0')
     parser.add_argument('--device', type=str, default=default_device())
+    parser.add_argument('--manifest', type=str, help='JSON list of runs (cluster array jobs)')
+    parser.add_argument('--task_id', type=int, default=os.environ.get('SLURM_ARRAY_TASK_ID'),
+                        help='manifest entry to run (default: SLURM_ARRAY_TASK_ID)')
+    parser.add_argument('--bundle_dir', type=str, help='directory of input builds (with --manifest)')
+    parser.add_argument('--runs_dir', type=str, help='directory for run outputs (with --manifest)')
     args = parser.parse_args(argv)
+    if args.manifest:
+        if args.task_id is None or not args.bundle_dir or not args.runs_dir:
+            parser.error('--manifest needs --task_id (or SLURM_ARRAY_TASK_ID), --bundle_dir and --runs_dir')
+        with open(args.manifest) as f:
+            entries = json.load(f)
+        run_task(entries[int(args.task_id)], args.bundle_dir, args.runs_dir, args.device)
+        return
+    if not args.out_dir:
+        parser.error('--out_dir is required without --manifest')
     cfg = dict(DEFAULTS)
     if args.config:
         with open(args.config) as f:

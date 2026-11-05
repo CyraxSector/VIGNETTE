@@ -40,6 +40,73 @@ class LDAModel:
         return self.lda.transform(x)
 
 
+class Fitted:
+    # What the harness needs from a fitted topic model: beta (T x V) and theta for some splits
+    def __init__(self, beta, theta):
+        self.beta, self.theta, self.t = np.asarray(beta), theta, len(beta)
+
+
+class LDAProvider:
+    # Classical models: B bootstrap refits on train (0.4); re-derivation is a refit on the split alone (0.5)
+    def __init__(self, x, n_boot, n_jobs):
+        self.x, self.n_boot, self.n_jobs = x, n_boot, n_jobs
+
+    def stability(self, t):
+        x = self.x
+        ref = LDAModel(t).fit(x['train'])
+        theta_val = ref.theta(x['validation'])
+        row = admissible(ref, theta_val)
+        if row['admissible']:
+            res = Parallel(n_jobs=self.n_jobs)(delayed(boot_one)(x['train'], x['validation'], t, b + 1, ref, theta_val)
+                                               for b in range(self.n_boot))
+            row.update(stability_row(res))
+        return row, Fitted(ref.beta, {s: ref.theta(x[s]) for s in SPLITS})
+
+    def rederive(self, t, split):
+        re = LDAModel(t).fit(self.x[split])
+        return Fitted(re.beta, {split: re.theta(self.x[split])})
+
+
+class RunsProvider:
+    """
+    Neural models trained elsewhere (train_topics.py, hpc/): <runs_dir>/<config>/T<t>/seed<s> and rederive_<split>.
+    Stability compares seeds 1-5 with seed 0 (0.4, spec change log 2026-11-03). Rows map back to subject ids by
+    split and row order, which the build's *_ids.pkl define.
+    """
+    def __init__(self, runs_dir, config, ids, vocab, seeds=5):
+        self.dir, self.ids, self.vocab, self.seeds = os.path.join(runs_dir, config), ids, vocab, seeds
+
+    def load(self, t, run):
+        path = os.path.join(self.dir, f'T{t}', run)
+        if not os.path.exists(f'{path}/run.json'):
+            raise FileNotFoundError(f'run missing: T{t}/{run}')
+        topics = duckdb.sql(f"SELECT * FROM '{path}/topics.parquet'").df()
+        if topics.token.tolist() != list(self.vocab):
+            raise ValueError(f'T{t}/{run}: vocabulary differs from the build')
+        df = duckdb.sql(f"SELECT * FROM '{path}/theta.parquet'").df()
+        cols = [f'theta_{i}' for i in range(t)]
+        theta = {}
+        for s, part in df.groupby('split'):
+            part = part.sort_values('row')
+            if part.row.tolist() != list(range(len(self.ids[s]))):
+                raise ValueError(f'T{t}/{run}: rows of {s} do not match the build')
+            if 'subject_id' in part and (part.subject_id.values != self.ids[s]).any():
+                raise ValueError(f'T{t}/{run}: subject ids of {s} do not match the build')
+            theta[s] = part[cols].values
+        return Fitted(topics[[f'beta_{i}' for i in range(t)]].values.T, theta)
+
+    def stability(self, t):
+        ref = self.load(t, 'seed0')
+        row = admissible(ref, ref.theta['validation'])
+        if row['admissible']:
+            others = [self.load(t, f'seed{s}') for s in range(1, self.seeds + 1)]
+            row.update(stability_row([compare(ref, o, ref.theta['validation'], o.theta['validation']) for o in others]))
+        return row, ref
+
+    def rederive(self, t, split):
+        return self.load(t, f'rederive_{split}')
+
+
 def cosine(a, b):
     a = a / np.linalg.norm(a, axis=1, keepdims=True)
     b = b / np.linalg.norm(b, axis=1, keepdims=True)
@@ -79,26 +146,18 @@ def admissible(model, theta_val):
             'admissible': bool(theta_val.mean(0).min() >= 0.01 and sim.max() <= 0.8)}
 
 
-def stability(x, t, n_boot, n_jobs):
-    ref = LDAModel(t).fit(x['train'])
-    theta_val = ref.theta(x['validation'])
-    row = admissible(ref, theta_val)
-    if not row['admissible']:
-        return row, ref
-    res = Parallel(n_jobs=n_jobs)(delayed(boot_one)(x['train'], x['validation'], t, b + 1, ref, theta_val)
-                                  for b in range(n_boot))
+def stability_row(res):
     cos, jac, corr = (np.array([r[i] for r in res]).mean(0) for i in range(3))
-    row.update({'topic_cosine': [round(float(v), 3) for v in cos], 'topic_top10_jaccard': [round(float(v), 3) for v in jac],
+    return {'topic_cosine': [round(float(v), 3) for v in cos], 'topic_top10_jaccard': [round(float(v), 3) for v in jac],
                 'topic_theta_corr': [round(float(v), 3) for v in corr], 'mean_stability': round(float(cos.mean()), 3),
                 'share_stable': round(float((cos >= 0.8).mean()), 3),
-                'accepted': bool((cos >= 0.8).mean() >= 0.8 and cos.min() >= 0.6)})
-    return row, ref
+            'accepted': bool((cos >= 0.8).mean() >= 0.8 and cos.min() >= 0.6)}
 
 
-def choose_t(x, n_boot, n_jobs):
+def choose_t(provider):
     rows, models = {}, {}
     for t in T_RANGE:
-        rows[t], models[t] = stability(x, t, n_boot, n_jobs)
+        rows[t], models[t] = provider.stability(t)
         print(f'T={t}: {rows[t].get("mean_stability", "inadmissible")}', flush=True)
     ok = {t: r['mean_stability'] for t, r in rows.items() if r['admissible']}
     if not ok:
@@ -108,9 +167,9 @@ def choose_t(x, n_boot, n_jobs):
     return t, rows, models[t]
 
 
-def replication(x, ref, t, split):
-    re = LDAModel(t).fit(x[split])
-    cos, jac, corr = compare(ref, re, ref.theta(x[split]), re.theta(x[split]))
+def replication(provider, ref, t, split):
+    re = provider.rederive(t, split)
+    cos, jac, corr = compare(ref, re, ref.theta[split], re.theta[split])
     return {'topic_cosine': [round(float(v), 3) for v in cos], 'topic_top10_jaccard': [round(float(v), 3) for v in jac],
             'theta_corr_applied_vs_rederived': [round(float(v), 3) for v in corr],
             'share_replicated': round(float((cos >= 0.7).mean()), 3), 'accepted': bool((cos >= 0.7).mean() >= 0.8)}
@@ -148,7 +207,7 @@ def coherence(model, x, vocab, names, coh_train):
         hyp[h] = {'markers_used': len(cols), 'best_topic': best, 'mean_log2_lift': round(float(l2[best].mean()), 3),
                   'share_markers_ge_1.5x': round(float((l2[best] >= np.log2(1.5)).mean()), 3),
                   'recovered': bool((l2[best] >= np.log2(1.5)).mean() >= 0.5)}
-    theta = model.theta(xt)
+    theta = model.theta['train']
     frailty = [index[m] for m in MARKERS['advanced_frailty'] if m in index]
     covars = {'token_count': np.asarray(xt.sum(1)).ravel(), 'adrd_principal': coh_train.adrd_principal.values.astype(float),
               'frailty_markers': np.asarray(xt[:, frailty].sum(1)).ravel()}
@@ -278,7 +337,9 @@ def confounding(theta, x, coh):
 def main():
     home = os.path.expanduser('~/data/mimic')
     parser = argparse.ArgumentParser(description='VIGNETTE topic harness (spec Amendment 1)')
-    parser.add_argument('--model', type=str, default='lda', choices=['lda'])
+    parser.add_argument('--model', type=str, default='lda', choices=['lda', 'runs'])
+    parser.add_argument('--runs_dir', type=str, help='--model runs: local copy of the cluster runs')
+    parser.add_argument('--config', type=str, help='--model runs: configuration name, e.g. P or A1')
     parser.add_argument('--out_dir', type=str, default=f'{home}/derived/vignette_abnlab')
     parser.add_argument('--mimic_dir', type=str, default=f'{home}/mimic-iv/2.2')
     parser.add_argument('--maps', type=str, default=f'{home}/maps')
@@ -292,17 +353,25 @@ def main():
     coh, x, ids, vocab, groups = load_outputs(args.out_dir)
     coh = load_mimic(coh, hosp)
     names = token_labels(vocab, groups, args.maps, hosp)
-    report = {'model': args.model, 'input': args.out_dir, 'n_boot': args.n_boot}
+    if args.model == 'runs':
+        if not args.runs_dir or not args.config:
+            parser.error('--model runs needs --runs_dir and --config')
+        provider = RunsProvider(args.runs_dir, args.config, ids, vocab)
+        report = {'model': f'runs:{args.config}', 'input': args.out_dir, 'runs_dir': args.runs_dir,
+                  'stability_seeds': provider.seeds}
+    else:
+        provider = LDAProvider(x, args.n_boot, args.n_jobs)
+        report = {'model': args.model, 'input': args.out_dir, 'n_boot': args.n_boot}
 
-    t, report['t_selection'], model = choose_t(x, args.n_boot, args.n_jobs)
+    t, report['t_selection'], model = choose_t(provider)
     report['t'] = t
     if t is None:
         report['error'] = 'no admissible T'
     else:
         report['stability'] = report['t_selection'][t]
-        report['replication'] = {s: replication(x, model, t, s) for s in ['test', 'temporal_test']}
+        report['replication'] = {s: replication(provider, model, t, s) for s in ['test', 'temporal_test']}
         report['coherence'] = coherence(model, x, vocab, names, coh.loc[ids['train']])
-        theta = {s: model.theta(x[s]) for s in SPLITS}
+        theta = {s: model.theta[s] for s in SPLITS}
         dev_ids = np.concatenate([ids['train'], ids['validation']])
         theta['dev'] = np.vstack([theta['train'], theta['validation']])
         ref = int(theta['dev'].mean(0).argmax())

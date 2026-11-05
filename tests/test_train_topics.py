@@ -15,7 +15,7 @@ from scipy.sparse import csr_matrix
 from sklearn.decomposition import LatentDirichletAllocation
 
 from topic_harness import match
-from train_topics import DEFAULTS, GRID, fit, infer, main
+from train_topics import DEFAULTS, GRID, fit, infer, main, run_task
 
 T, V = 4, 40
 VOCAB = [f'phe:{i}' for i in range(20)] + [f'lab:{i}' for i in range(20)]
@@ -127,7 +127,8 @@ def test_cli_single_run(tmp_path):
     assert run['t'] == 3 and run['config']['dim'] == 16 and run['best']['epoch'] >= 2
     theta = duckdb.sql(f"SELECT * FROM '{out}/theta.parquet'").df()
     assert len(theta) == 300 + 80 + 60 + 70 and theta.subject_id.is_unique
-    assert list(theta.columns) == ['subject_id', 'theta_0', 'theta_1', 'theta_2']
+    assert list(theta.columns) == ['subject_id', 'split', 'row', 'theta_0', 'theta_1', 'theta_2']
+    assert theta.groupby('split').row.apply(lambda r: list(r) == list(range(len(r)))).all(), 'rows keep input order'
     np.testing.assert_allclose(theta.filter(like='theta_').sum(1), 1.0, rtol=1e-5)
     topics = duckdb.sql(f"SELECT * FROM '{out}/topics.parquet'").df()
     assert topics.token.tolist() == VOCAB
@@ -153,3 +154,38 @@ def test_cli_rejects_unknown_config(tmp_path):
     cfg.write_text(json.dumps({'learning_rate': 0.1}))
     with pytest.raises(ValueError):
         main(['--data_dir', str(tmp_path), '--out_dir', str(tmp_path / 'x'), '--config', str(cfg), '--t', '3'])
+
+
+def test_manifest_runs_without_subject_ids(tmp_path):
+    bundle = tmp_path / 'bundle' / 'notes'
+    bundle.mkdir(parents=True)
+    write_split_dir(bundle)
+    for f in bundle.glob('*_ids.pkl'):
+        f.unlink()
+    tiny = {'dim': 16, 'heads': 2, 'max_epochs': 3, 'warmup': 2}
+    entries = [{'name': 'P/T3/seed0', 'data': 'notes', 'config': tiny, 't': 3, 'seed': 0},
+               {'name': 'P/T3/rederive_test', 'data': 'notes', 'config': tiny, 't': 3, 'seed': 0,
+                'train_split': 'test', 'steps': 4}]
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps(entries))
+    runs = tmp_path / 'runs'
+    for i in range(2):
+        main(['--manifest', str(manifest), '--task_id', str(i), '--bundle_dir', str(tmp_path / 'bundle'),
+              '--runs_dir', str(runs), '--device', 'cpu'])
+    ref = json.load(open(runs / 'P/T3/seed0/run.json'))
+    re = json.load(open(runs / 'P/T3/rederive_test/run.json'))
+    assert ref['train_split'] == 'train' and ref['best'] is not None
+    assert re['train_split'] == 'test' and re['steps'] == 4 and re['best'] is None
+    theta = duckdb.sql(f"SELECT * FROM '{runs}/P/T3/seed0/theta.parquet'").df()
+    assert 'subject_id' not in theta.columns and list(theta.columns[:2]) == ['split', 'row']
+    mtime = os.path.getmtime(runs / 'P/T3/seed0/run.json')
+    run_task(entries[0], str(tmp_path / 'bundle'), str(runs), 'cpu')
+    assert os.path.getmtime(runs / 'P/T3/seed0/run.json') == mtime, 'a finished run is skipped'
+    with pytest.raises(ValueError):
+        run_task({**entries[0], 'name': 'bad', 'config': {'learning_rate': 1}}, str(tmp_path / 'bundle'), str(runs), 'cpu')
+
+
+def test_fixed_steps_ignore_the_epoch_cap(data):
+    x_train, _, _ = data
+    _, info = fit(x_train[:100], VOCAB, T, {**SMALL, 'max_epochs': 2}, seed=0, steps=7)
+    assert info['steps'] == 7 and info['history'][-1]['epoch'] == 7, 'one batch per epoch: 7 epochs despite the cap'
