@@ -20,7 +20,7 @@ from topic_model import Encoder, TopicModel, completion_score, completion_split,
 
 SPLITS = ['train', 'validation', 'test', 'temporal_test']
 DEFAULTS = {'encoder': 'gat', 'decoder': 'prodlda', 'dim': 128, 'heads': 4, 'layers': 2, 'dropout': 0.1,
-            'mask_rate': 0.1, 'lr': 2e-3, 'batch_size': 256, 'max_epochs': 200, 'patience': 10, 'warmup': 20,
+            'mask_rate': 0.1, 'lr': 2e-3, 'batch_size': 256, 'max_epochs': 400, 'patience': 10, 'warmup': 20,
             'clip': 5.0, 'completion_frac': 0.2, 'completion_seed': 0, 'adam_beta1': 0.99, 'theta_dropout': 0.2}
 GRID = {'lr': [1e-3, 2e-3], 'dropout': [0.1, 0.3], 'mask_rate': [0.1, 0.25], 'theta_dropout': [0.0, 0.2]}
 GRID_T = 8
