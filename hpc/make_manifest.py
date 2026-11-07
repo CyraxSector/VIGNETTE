@@ -2,7 +2,6 @@
 Write the run manifest for one phase of the cluster runs.
 """
 import argparse
-import itertools
 import json
 import os
 import sys
@@ -14,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'evaluate')]
 
 from topic_harness import T_RANGE  # noqa: E402
-from train_topics import GRID, GRID_T, admissibility  # noqa: E402
+from train_topics import DEFAULTS, GRID, GRID_T, admissibility, grid_combos  # noqa: E402
 
 GRID_ENCODERS = ['ff', 'gat', 'gat_residual']
 # Configuration: encoder and input build; A2 (knowledge edges) and A5 (mixture-of-Gaussians prior) come later
@@ -24,14 +23,17 @@ SEEDS = range(6)
 REDERIVE_SPLITS = ['test', 'temporal_test']
 
 
-def grid_name(encoder, lr, dropout, mask_rate):
-    return f'grid/{encoder}/lr{lr}_do{dropout}_m{mask_rate}'
+SHORT = {'lr': 'lr', 'dropout': 'do', 'mask_rate': 'm', 'theta_dropout': 'td'}
+
+
+def grid_name(decoder, encoder, combo):
+    return f'grid/{decoder}/{encoder}/' + '_'.join(f'{SHORT[k]}{combo[k]}' for k in GRID)
 
 
 def grid_entries(base):
-    return [{'name': grid_name(e, lr, do, m), 'data': 'notes', 't': GRID_T, 'seed': 0,
-             'config': {**base, 'encoder': e, 'lr': lr, 'dropout': do, 'mask_rate': m}}
-            for e in GRID_ENCODERS for lr, do, m in itertools.product(GRID['lr'], GRID['dropout'], GRID['mask_rate'])]
+    decoder = base.get('decoder', DEFAULTS['decoder'])
+    return [{'name': grid_name(decoder, e, c), 'data': 'notes', 't': GRID_T, 'seed': 0,
+             'config': {**base, 'encoder': e, **c}} for e in GRID_ENCODERS for c in grid_combos()]
 
 
 def read_run(path):
@@ -42,21 +44,21 @@ def read_run(path):
     return run, theta.filter(like='theta_').values, beta
 
 
-def summarise_grid(runs_dir):
+def summarise_grid(runs_dir, decoder=DEFAULTS['decoder']):
     out = {}
     for e in GRID_ENCODERS:
         rows = []
-        for lr, do, m in itertools.product(GRID['lr'], GRID['dropout'], GRID['mask_rate']):
-            path = os.path.join(runs_dir, grid_name(e, lr, do, m))
+        for c in grid_combos():
+            path = os.path.join(runs_dir, grid_name(decoder, e, c))
             if not os.path.exists(f'{path}/run.json'):
-                raise FileNotFoundError(f'grid run missing: {grid_name(e, lr, do, m)}')
+                raise FileNotFoundError(f'grid run missing: {grid_name(decoder, e, c)}')
             run, theta_val, beta = read_run(path)
-            rows.append({'lr': lr, 'dropout': do, 'mask_rate': m, 'val_completion': run['best']['val_completion'],
+            rows.append({**c, 'val_completion': run['best']['val_completion'],
                          'best_epoch': run['best']['epoch'], 'epochs_run': len(run['history']),
                          **admissibility(beta, theta_val)})
         best = max(rows, key=lambda r: r['val_completion'])
         out[e] = {'runs': rows, 'selected': {k: best[k] for k in GRID},
-                  'decoder_fallback_needed': not any(r['theta_admissible'] for r in rows)}
+                  'none_admissible': not any(r['admissible'] for r in rows)}
     return out
 
 
@@ -108,14 +110,15 @@ def main(argv=None):
     elif args.phase == 'main':
         if not args.runs_dir:
             parser.error('main needs --runs_dir')
-        grid = summarise_grid(args.runs_dir)
-        with open(os.path.join(args.runs_dir, 'grid', 'grid_summary.json'), 'w') as f:
+        decoder = base.get('decoder', DEFAULTS['decoder'])
+        grid = summarise_grid(args.runs_dir, decoder)
+        with open(os.path.join(args.runs_dir, 'grid', decoder, 'grid_summary.json'), 'w') as f:
             json.dump(grid, f, indent=2)
         for e, g in grid.items():
-            print(f"{e}: selected {g['selected']}; decoder fallback needed: {g['decoder_fallback_needed']}")
-        if grid['gat']['decoder_fallback_needed']:
-            # Design note 3.2: no primary grid point is admissible -> switch to ProdLDA and log it before going on
-            print('STOP: every primary grid point is inadmissible; the ProdLDA fallback applies. No manifest written.')
+            print(f"{e}: selected {g['selected']}; no admissible grid point: {g['none_admissible']}")
+        if grid['gat']['none_admissible']:
+            # Design note 3.2 (as amended 2026-11-06): no admissible primary grid point means the decoder has failed
+            print('STOP: no primary grid point is admissible (spec 0.3). No manifest written.')
             return 2
         entries = main_entries(grid, base)
     else:

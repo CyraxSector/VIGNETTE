@@ -19,11 +19,15 @@ import torch
 from topic_model import Encoder, TopicModel, completion_score, completion_split, pad, token_types
 
 SPLITS = ['train', 'validation', 'test', 'temporal_test']
-DEFAULTS = {'encoder': 'gat', 'decoder': 'mixture', 'dim': 128, 'heads': 4, 'layers': 2, 'dropout': 0.1,
+DEFAULTS = {'encoder': 'gat', 'decoder': 'prodlda', 'dim': 128, 'heads': 4, 'layers': 2, 'dropout': 0.1,
             'mask_rate': 0.1, 'lr': 2e-3, 'batch_size': 256, 'max_epochs': 200, 'patience': 10, 'warmup': 20,
-            'clip': 5.0, 'completion_frac': 0.2, 'completion_seed': 0}
-GRID = {'lr': [1e-3, 2e-3], 'dropout': [0.1, 0.3], 'mask_rate': [0.1, 0.25]}
+            'clip': 5.0, 'completion_frac': 0.2, 'completion_seed': 0, 'adam_beta1': 0.99, 'theta_dropout': 0.2}
+GRID = {'lr': [1e-3, 2e-3], 'dropout': [0.1, 0.3], 'mask_rate': [0.1, 0.25], 'theta_dropout': [0.0, 0.2]}
 GRID_T = 8
+
+
+def grid_combos():
+    return [dict(zip(GRID, values)) for values in itertools.product(*GRID.values())]
 CHUNK = 512
 
 
@@ -38,7 +42,7 @@ def default_device():
 def build(cfg, vocab, t, knowledge=None):
     enc = Encoder(token_types(vocab), cfg['encoder'], cfg['dim'], cfg['heads'], cfg['layers'], cfg['dropout'],
                   mask_rate=cfg['mask_rate'], knowledge=knowledge)
-    return TopicModel(enc, len(vocab), t, cfg['dim'], cfg['decoder'])
+    return TopicModel(enc, len(vocab), t, cfg['dim'], cfg['decoder'], cfg['theta_dropout'])
 
 
 def trim(tokens, mask, idx):
@@ -66,7 +70,9 @@ def fit(x_train, vocab, t, cfg, seed=0, x_val=None, steps=None, device='cpu', kn
         raise ValueError('give either x_val (early stopping) or steps (fixed length)')
     torch.manual_seed(seed)
     model = build(cfg, vocab, t, knowledge).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg['lr'])
+    # beta1 = 0.99 as in the ProdLDA reference code; parameters without gradients (batch-norm scales) are left out
+    opt = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=cfg['lr'],
+                           betas=(cfg['adam_beta1'], 0.999))
     tokens, mask = (a.to(device) for a in pad(x_train))
     if x_val is not None:
         val_tokens, val_mask = (a.to(device) for a in pad(x_val))
@@ -79,6 +85,9 @@ def fit(x_train, vocab, t, cfg, seed=0, x_val=None, steps=None, device='cpu', kn
         model.train()
         sums = torch.zeros(2, device=device)
         for idx in torch.randperm(len(tokens), generator=gen).split(cfg['batch_size']):
+            if len(idx) < 2:
+                # Batch normalisation needs two patients; a single leftover patient waits for the next epoch
+                continue
             tok, m = trim(tokens, mask, idx.to(device))
             recon, kl = model(tok, m)
             loss = (recon + weight * kl).mean()
@@ -122,8 +131,9 @@ def admissibility(beta, theta_val):
     unit = beta / np.linalg.norm(beta, axis=1, keepdims=True)
     sim = unit @ unit.T
     np.fill_diagonal(sim, 0)
+    # Spec 0.3: every topic has mean theta >= 1% in validation and no two topics have beta cosine > 0.8
     return {'min_mean_theta': round(float(theta_val.mean(0).min()), 4), 'max_topic_cosine': round(float(sim.max()), 3),
-            'theta_admissible': bool(theta_val.mean(0).min() >= 0.01)}
+            'admissible': bool(theta_val.mean(0).min() >= 0.01 and sim.max() <= 0.8)}
 
 
 def load(data_dir):
@@ -191,11 +201,11 @@ def run_task(entry, bundle_dir, runs_dir, device):
 
 def grid(x, vocab, base, device, knowledge=None):
     rows = []
-    for lr, dropout, mask_rate in itertools.product(GRID['lr'], GRID['dropout'], GRID['mask_rate']):
-        cfg = {**base, 'lr': lr, 'dropout': dropout, 'mask_rate': mask_rate}
+    for combo in grid_combos():
+        cfg = {**base, **combo}
         model, info = fit(x['train'], vocab, GRID_T, cfg, seed=0, x_val=x['validation'], device=device,
                           knowledge=knowledge)
-        row = {'lr': lr, 'dropout': dropout, 'mask_rate': mask_rate, 'val_completion': info['best']['val_completion'],
+        row = {**combo, 'val_completion': info['best']['val_completion'],
                'best_epoch': info['best']['epoch'], 'epochs_run': len(info['history']),
                'seconds': info['history'][-1]['seconds'],
                **admissibility(model.beta.cpu().numpy(), infer(model, x['validation'], device))}
@@ -203,7 +213,7 @@ def grid(x, vocab, base, device, knowledge=None):
         rows.append(row)
     best = max(rows, key=lambda r: r['val_completion'])
     return {'t': GRID_T, 'runs': rows, 'selected': {k: best[k] for k in GRID},
-            'decoder_fallback_needed': not any(r['theta_admissible'] for r in rows)}
+            'none_admissible': not any(r['admissible'] for r in rows)}
 
 
 def main(argv=None):
@@ -247,7 +257,7 @@ def main(argv=None):
         result = grid(x, vocab, cfg, args.device, knowledge)
         with open(f'{args.out_dir}/grid.json', 'w') as f:
             json.dump({'base_config': cfg, **result}, f, indent=2)
-        print(f"selected {result['selected']}; decoder fallback needed: {result['decoder_fallback_needed']}")
+        print(f"selected {result['selected']}; no admissible grid point: {result['none_admissible']}")
         return
     if args.t is None:
         parser.error('--t is required without --grid')

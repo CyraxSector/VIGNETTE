@@ -44,12 +44,41 @@ def data():
     return x_train, x_val, beta
 
 
+def planted_prodlda(n, seed=0, draws=25, strength=4.0):
+    # Product of experts, as ProdLDA assumes: p(w | theta) = softmax(theta @ B); topic t is softmax(B_t)
+    rng = np.random.default_rng(seed)
+    logits = np.zeros((T, V))
+    for k in range(T):
+        logits[k, 10 * k:10 * (k + 1)] = strength
+    theta = rng.dirichlet(np.full(T, 0.3), n)
+    x = np.zeros((n, V), np.float32)
+    for i in range(n):
+        p = np.exp(theta[i] @ logits)
+        x[i, rng.choice(V, draws, p=p / p.sum())] = 1
+    beta = np.exp(logits)
+    return csr_matrix(x), beta / beta.sum(1, keepdims=True)
+
+
+@pytest.fixture(scope='module')
+def data_prodlda():
+    x_train, beta = planted_prodlda(1500, seed=0)
+    x_val, _ = planted_prodlda(300, seed=1)
+    return x_train, x_val, beta
+
+
+# Each decoder is checked on data from its own generative model: a product of experts need not reproduce the
+# components of a mixture, even when it fits mixture data as well (paper/step4_design.md, change log 2026-11-06)
+RECOVERY = {'mixture': {'decoder': 'mixture', 'adam_beta1': 0.9},
+            'prodlda': {'decoder': 'prodlda', 'theta_dropout': 0.0, 'lr': 2e-3}}
+
+
 @pytest.mark.parametrize('kind', ['gat', 'ff'])
-def test_planted_topics_are_recovered(data, kind):
-    x_train, x_val, beta = data
-    model, info = fit(x_train, VOCAB, T, {**SMALL, 'encoder': kind}, seed=0, x_val=x_val)
+@pytest.mark.parametrize('decoder', ['mixture', 'prodlda'])
+def test_planted_topics_are_recovered(data, data_prodlda, decoder, kind):
+    x_train, x_val, beta = data if decoder == 'mixture' else data_prodlda
+    model, info = fit(x_train, VOCAB, T, {**SMALL, 'encoder': kind, **RECOVERY[decoder]}, seed=0, x_val=x_val)
     _, cos = match(beta, model.beta.numpy())
-    assert cos.min() >= 0.9, f'{kind}: matched cosine {np.round(cos, 3)}'
+    assert cos.min() >= 0.9, f'{decoder}/{kind}: matched cosine {np.round(cos, 3)}'
     assert info['best']['kl_weight'] == 1.0, 'the selected epoch is after the KL warm-up'
 
 
@@ -145,7 +174,7 @@ def test_cli_grid(tmp_path):
     assert len(g['runs']) == np.prod([len(v) for v in GRID.values()])
     best = max(g['runs'], key=lambda r: r['val_completion'])
     assert g['selected'] == {k: best[k] for k in GRID}
-    assert g['decoder_fallback_needed'] == (not any(r['theta_admissible'] for r in g['runs']))
+    assert g['none_admissible'] == (not any(r['admissible'] for r in g['runs']))
 
 
 def test_cli_rejects_unknown_config(tmp_path):
@@ -189,3 +218,12 @@ def test_fixed_steps_ignore_the_epoch_cap(data):
     x_train, _, _ = data
     _, info = fit(x_train[:100], VOCAB, T, {**SMALL, 'max_epochs': 2}, seed=0, steps=7)
     assert info['steps'] == 7 and info['history'][-1]['epoch'] == 7, 'one batch per epoch: 7 epochs despite the cap'
+
+
+def test_config_reaches_the_model():
+    from train_topics import build
+    for td in GRID['theta_dropout']:
+        m = build({**SMALL, 'theta_dropout': td}, VOCAB, T)
+        assert m.decoder == 'prodlda' and m.theta_dropout.p == td
+    assert DEFAULTS['decoder'] == 'prodlda' and DEFAULTS['adam_beta1'] == 0.99
+    assert build({**SMALL, 'decoder': 'mixture'}, VOCAB, T).decoder == 'mixture'

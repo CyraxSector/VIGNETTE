@@ -12,7 +12,8 @@ fi
 source "$VENV/bin/activate"
 pip install -q --upgrade pip
 pip install -q torch==2.12.0 --index-url https://download.pytorch.org/whl/cu126
-pip install -q numpy==2.2.6 scipy==1.14.1 scikit-learn==1.7.2 pandas==2.3.3 duckdb==1.5.6 tqdm==4.68.2 pytest==6.2.5
+pip install -q numpy==2.2.6 scipy==1.14.1 scikit-learn==1.7.2 pandas==2.3.3 duckdb==1.5.6 tqdm==4.68.2 pytest==6.2.5 \
+    statsmodels==0.14.6 joblib==1.5.3
 
 python - <<'PY'
 import torch

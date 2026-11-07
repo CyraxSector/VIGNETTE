@@ -156,9 +156,19 @@ def gaussian_kl(mu, logvar, prior_mu, prior_var):
     return 0.5 * ((logvar.exp() + (mu - prior_mu) ** 2) / prior_var - 1 + prior_var.log() - logvar).sum(-1)
 
 
+def shift_only_batchnorm(n):
+    # Batch normalization with the scale fixed at 1
+    bn = nn.BatchNorm1d(n)
+    bn.weight.requires_grad_(False)
+    return bn
+
+
 class TopicModel(nn.Module):
-    # Logistic-normal prior with alpha = 1/T, amortised Gaussian posterior and a mixture (LDA) or ProdLDA decoder
-    def __init__(self, encoder, n_tokens, n_topics, dim=128, decoder='mixture'):
+    """
+    Logistic-normal prior with alpha = 1/T, amortised Gaussian posterior, and either a mixture (LDA) decoder or
+    ProdLDA as in Srivastava & Sutton (2017).
+    """
+    def __init__(self, encoder, n_tokens, n_topics, dim=128, decoder='prodlda', theta_dropout=0.2):
         super().__init__()
         if decoder not in DECODERS:
             raise ValueError(f'unknown decoder: {decoder}')
@@ -166,12 +176,18 @@ class TopicModel(nn.Module):
         self.mu = nn.Linear(dim, n_topics)
         self.logvar = nn.Linear(dim, n_topics)
         self.topic_logits = nn.Parameter(torch.randn(n_topics, n_tokens) * 0.01)
+        if decoder == 'prodlda':
+            self.mu_bn, self.logvar_bn = shift_only_batchnorm(n_topics), shift_only_batchnorm(n_topics)
+            self.logits_bn = shift_only_batchnorm(n_tokens)
+            self.theta_dropout = nn.Dropout(theta_dropout)
         prior_mu, prior_var = dirichlet_laplace(torch.full((n_topics,), 1.0 / n_topics))
         self.register_buffer('prior_mu', prior_mu)
         self.register_buffer('prior_var', prior_var)
 
     def posterior(self, tokens, mask):
         h = self.encoder(tokens, mask)
+        if self.decoder == 'prodlda':
+            return self.mu_bn(self.mu(h)), self.logvar_bn(self.logvar(h))
         return self.mu(h), self.logvar(h)
 
     def token_log_probs(self, z):
@@ -179,7 +195,7 @@ class TopicModel(nn.Module):
         if self.decoder == 'mixture':
             log_beta = F.log_softmax(self.topic_logits, dim=1)
             return torch.logsumexp(F.log_softmax(z, dim=1).unsqueeze(2) + log_beta.unsqueeze(0), dim=1)
-        return F.log_softmax(F.softmax(z, dim=1) @ self.topic_logits, dim=1)
+        return F.log_softmax(self.logits_bn(self.theta_dropout(F.softmax(z, dim=1)) @ self.topic_logits), dim=1)
 
     def forward(self, tokens, mask):
         # Per-patient reconstruction of every token in the set (masked ones included) and KL to the prior
@@ -195,7 +211,15 @@ class TopicModel(nn.Module):
 
     @property
     def beta(self):
-        return F.softmax(self.topic_logits, dim=1).detach()
+        # Topic t is the decoder output for a patient entirely in topic t. For ProdLDA that includes the batch
+        # normalisation of the logits (running statistics), without which the rows of B are not distributions over tokens
+        with torch.no_grad():
+            if self.decoder == 'prodlda':
+                bn = self.logits_bn
+                logits = F.batch_norm(self.topic_logits, bn.running_mean, bn.running_var, bn.weight, bn.bias,
+                                      training=False, eps=bn.eps)
+                return F.softmax(logits, dim=1)
+            return F.softmax(self.topic_logits, dim=1)
 
 
 def completion_split(mask, frac=0.2, seed=0):

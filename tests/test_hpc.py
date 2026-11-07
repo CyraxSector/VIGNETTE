@@ -99,13 +99,14 @@ def test_grid_manifest(tmp_path):
     assert make_manifest.main(['grid', '--out', str(manifest)]) == 0
     entries = json.load(open(manifest))
     n = int(np.prod([len(v) for v in GRID.values()]))
-    assert len(entries) == len(make_manifest.GRID_ENCODERS) * n == 24
+    assert len(entries) == len(make_manifest.GRID_ENCODERS) * n == 48
     assert {e['t'] for e in entries} == {8} and {e['seed'] for e in entries} == {0}
     assert {e['data'] for e in entries} == {'notes'}
     for enc in make_manifest.GRID_ENCODERS:
-        combos = {(e['config']['lr'], e['config']['dropout'], e['config']['mask_rate'])
-                  for e in entries if e['config']['encoder'] == enc}
+        combos = {tuple(e['config'][k] for k in GRID) for e in entries if e['config']['encoder'] == enc}
         assert len(combos) == n
+    assert all(e['name'].startswith(f"grid/prodlda/{e['config']['encoder']}/") for e in entries)
+    assert len({e['name'] for e in entries}) == len(entries)
 
 
 def run_grid(tmp_path, out):
@@ -119,12 +120,15 @@ def run_grid(tmp_path, out):
     return cfg, runs
 
 
-def test_main_manifest_uses_the_grid_selection(bundle):
+def test_main_manifest_uses_the_grid_selection(bundle, monkeypatch):
     tmp, out = bundle
     cfg, runs = run_grid(tmp, out)
+    # Tiny synthetic models are not admissible; mark them admissible so that the selection logic is exercised
+    real = make_manifest.admissibility
+    monkeypatch.setattr(make_manifest, 'admissibility', lambda b, th: {**real(b, th), 'admissible': True})
     manifest = tmp / 'main.json'
     assert make_manifest.main(['main', '--out', str(manifest), '--runs_dir', str(runs), '--base_config', str(cfg)]) == 0
-    summary = json.load(open(runs / 'grid' / 'grid_summary.json'))
+    summary = json.load(open(runs / 'grid' / 'prodlda' / 'grid_summary.json'))
     for enc, g in summary.items():
         best = max(g['runs'], key=lambda r: r['val_completion'])
         assert g['selected'] == {k: best[k] for k in GRID}
@@ -140,14 +144,14 @@ def test_main_manifest_uses_the_grid_selection(bundle):
     assert sorted({e['seed'] for e in entries}) == list(range(6))
 
 
-def test_main_manifest_stops_on_decoder_fallback(bundle, monkeypatch):
+def test_main_manifest_stops_without_an_admissible_primary(bundle, monkeypatch):
     tmp, out = bundle
     _, runs = run_grid(tmp, out)
     real = make_manifest.summarise_grid
 
-    def inadmissible(runs_dir):
-        g = real(runs_dir)
-        g['gat']['decoder_fallback_needed'] = True
+    def inadmissible(runs_dir, decoder):
+        g = real(runs_dir, decoder)
+        g['gat']['none_admissible'] = True
         return g
     monkeypatch.setattr(make_manifest, 'summarise_grid', inadmissible)
     manifest = tmp / 'main.json'

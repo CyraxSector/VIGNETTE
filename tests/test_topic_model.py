@@ -313,11 +313,66 @@ def test_mixture_decoder_is_lda_likelihood():
         torch.testing.assert_close(m.token_log_probs(z), expected)
 
 
-def test_prodlda_decoder():
+def bn_eval(bn, x):
+    return (x - bn.running_mean) / torch.sqrt(bn.running_var + bn.eps) * bn.weight + bn.bias
+
+
+def prodlda_with_stats():
+    # Non-trivial running statistics and shifts, so that the formulas below are actually exercised
     m = topic_model('prodlda')
+    g = torch.Generator().manual_seed(5)
+    for bn in [m.mu_bn, m.logvar_bn, m.logits_bn]:
+        n = bn.num_features
+        bn.running_mean.copy_(torch.randn(n, generator=g))
+        bn.running_var.copy_(torch.rand(n, generator=g) + 0.5)
+        bn.bias.data.copy_(torch.randn(n, generator=g))
+    return m
+
+
+def test_prodlda_decoder():
+    m = prodlda_with_stats()
     z = torch.randn(3, T)
     with torch.no_grad():
-        torch.testing.assert_close(m.token_log_probs(z), torch.log_softmax(torch.softmax(z, 1) @ m.topic_logits, 1))
+        expected = torch.log_softmax(bn_eval(m.logits_bn, torch.softmax(z, 1) @ m.topic_logits), 1)
+        torch.testing.assert_close(m.token_log_probs(z), expected)
+
+
+def test_prodlda_posterior_is_batch_normalised():
+    m = prodlda_with_stats()
+    tokens, mask = pad(random_patients())
+    with torch.no_grad():
+        h = m.encoder(tokens, mask)
+        mu, logvar = m.posterior(tokens, mask)
+        torch.testing.assert_close(mu, bn_eval(m.mu_bn, m.mu(h)))
+        torch.testing.assert_close(logvar, bn_eval(m.logvar_bn, m.logvar(h)))
+        torch.testing.assert_close(m.theta(tokens, mask), torch.softmax(bn_eval(m.mu_bn, m.mu(h)), 1))
+
+
+def test_prodlda_batchnorm_has_fixed_scale_and_learned_shift():
+    m = topic_model('prodlda')
+    for bn in [m.mu_bn, m.logvar_bn, m.logits_bn]:
+        assert not bn.weight.requires_grad and torch.equal(bn.weight, torch.ones_like(bn.weight))
+        assert bn.bias.requires_grad
+    assert not hasattr(topic_model('mixture'), 'logits_bn'), 'the mixture decoder has no batch normalisation'
+
+
+def test_prodlda_theta_dropout_only_in_training():
+    m = prodlda_with_stats()
+    z = torch.randn(4, T)
+    with torch.no_grad():
+        a, b = m.token_log_probs(z), m.token_log_probs(z)
+        torch.testing.assert_close(a, b)
+        m.train()
+        m.logits_bn.eval()
+        c = m.token_log_probs(z)
+    assert not torch.allclose(a, c)
+    assert m.theta_dropout.p == 0.2
+
+
+def test_prodlda_patients_are_independent_at_inference():
+    m = prodlda_with_stats()
+    tokens, mask = pad(random_patients())
+    torch.testing.assert_close(m.theta(tokens[2:3], mask[2:3]), m.theta(tokens, mask)[2:3])
 
 
 @pytest.mark.parametrize('decoder', DECODERS)
