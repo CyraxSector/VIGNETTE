@@ -10,7 +10,8 @@ from statsmodels.duration.survfunc import SurvfuncRight
 
 from harness import (LatentClass, aalen_johansen, cramers_v, eta_squared, jaccard_match, outcomes, prediction_strength,
                      rate, stability)
-from topic_harness import LDAModel, compare, harrell_c, icd_subtype, match, npmi, theta_features, top_jaccard
+from topic_harness import (LDAModel, compare, harrell_c, icd_subtype, marker_hypotheses, match, notes_only, npmi,
+                           theta_features, top_jaccard)
 
 rng = np.random.default_rng(0)
 
@@ -157,6 +158,26 @@ def test_icd_subtype_grouping():
 def test_theta_features_drop_reference_and_scale():
     theta = np.array([[0.5, 0.3, 0.2], [0.1, 0.1, 0.8]])
     assert np.allclose(theta_features(theta, 0), [[3, 2], [1, 8]])
+
+
+def test_notes_only_keeps_note_columns_in_order():
+    vocab = ['phe:401', 'note:C1', 'rx:insulin', 'note:C2+1']
+    x = {'train': csr_matrix(np.arange(8).reshape(2, 4)), 'test': csr_matrix(np.arange(4).reshape(1, 4))}
+    sub, sub_vocab = notes_only(x, vocab)
+    assert sub_vocab == ['note:C1', 'note:C2+1']
+    assert sub['train'].toarray().tolist() == [[1, 3], [5, 7]] and sub['test'].toarray().tolist() == [[1, 3]]
+
+
+def test_marker_hypotheses():
+    vocab = ['phe:401', 'rx:metoprolol', 'note:C1']
+    index = {v: i for i, v in enumerate(vocab)}
+    lift = np.array([[1.0, 1.0, 1.0], [2.0, 4.0, 0.5]])
+    hyp = marker_hypotheses(lift, index)
+    assert hyp['cardiometabolic_vascular'] == {'markers_used': 2, 'best_topic': 1, 'mean_log2_lift': 1.5,
+                                               'share_markers_ge_1.5x': 1.0, 'recovered': True}
+    # No marker in the vocabulary (notes-only input): not applicable rather than NaN
+    assert hyp['neuropsychiatric'] == {'markers_used': 0, 'recovered': None}
+    assert all(h == {'markers_used': 0, 'recovered': None} for h in marker_hypotheses(lift[:, 2:], {'note:C1': 0}).values())
 
 
 def test_token_labels(tmp_path):

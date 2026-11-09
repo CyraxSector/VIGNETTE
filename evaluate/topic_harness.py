@@ -185,6 +185,28 @@ def npmi(top, xb):
     return float(np.mean(vals))
 
 
+def marker_hypotheses(lift, index):
+    hyp = {}
+    for h, markers in MARKERS.items():
+        cols = [index[m] for m in markers if m in index]
+        if not cols:
+            # e.g. notes-only input (A4): the marker sets contain no note concepts
+            hyp[h] = {'markers_used': 0, 'recovered': None}
+            continue
+        l2 = np.log2(lift[:, cols])
+        best = int(l2.mean(1).argmax())
+        hyp[h] = {'markers_used': len(cols), 'best_topic': best, 'mean_log2_lift': round(float(l2[best].mean()), 3),
+                  'share_markers_ge_1.5x': round(float((l2[best] >= np.log2(1.5)).mean()), 3),
+                  'recovered': bool((l2[best] >= np.log2(1.5)).mean() >= 0.5)}
+    return hyp
+
+
+def notes_only(x, vocab):
+    # Modality ablation A4: the note-concept columns, selected as in hpc/export_bundle.py
+    cols = [i for i, v in enumerate(vocab) if v.startswith('note:')]
+    return {s: m[:, cols] for s, m in x.items()}, [vocab[i] for i in cols]
+
+
 def coherence(model, x, vocab, names, coh_train):
     xt = x['train']
     freq = np.asarray(xt.sum(0)).ravel()
@@ -199,18 +221,12 @@ def coherence(model, x, vocab, names, coh_train):
                      'tokens': [{'token': vocab[j], 'label': names[vocab[j]], 'beta': round(float(model.beta[t, j]), 4),
                                  'lift': round(float(lift[t, j]), 2)} for j in order]}
     index = {v: i for i, v in enumerate(vocab)}
-    hyp = {}
-    for h, markers in MARKERS.items():
-        cols = [index[m] for m in markers if m in index]
-        l2 = np.log2(lift[:, cols])
-        best = int(l2.mean(1).argmax())
-        hyp[h] = {'markers_used': len(cols), 'best_topic': best, 'mean_log2_lift': round(float(l2[best].mean()), 3),
-                  'share_markers_ge_1.5x': round(float((l2[best] >= np.log2(1.5)).mean()), 3),
-                  'recovered': bool((l2[best] >= np.log2(1.5)).mean() >= 0.5)}
+    hyp = marker_hypotheses(lift, index)
     theta = model.theta['train']
     frailty = [index[m] for m in MARKERS['advanced_frailty'] if m in index]
-    covars = {'token_count': np.asarray(xt.sum(1)).ravel(), 'adrd_principal': coh_train.adrd_principal.values.astype(float),
-              'frailty_markers': np.asarray(xt[:, frailty].sum(1)).ravel()}
+    covars = {'token_count': np.asarray(xt.sum(1)).ravel(), 'adrd_principal': coh_train.adrd_principal.values.astype(float)}
+    if frailty:
+        covars['frailty_markers'] = np.asarray(xt[:, frailty].sum(1)).ravel()
     covars.update({c: coh_train[c].values.astype(float) for c in coh_train.columns
                    if c.startswith('adrd_') and c != 'adrd_principal'})
     corr = {k: [round(float(pearsonr(theta[:, t], v)[0]), 3) for t in range(model.t)] for k, v in covars.items()}
@@ -341,6 +357,7 @@ def main():
     parser.add_argument('--runs_dir', type=str, help='--model runs: local copy of the cluster runs')
     parser.add_argument('--config', type=str, help='--model runs: configuration name, e.g. P or A1')
     parser.add_argument('--out_dir', type=str, default=f'{home}/derived/vignette_abnlab')
+    parser.add_argument('--notes_only', action='store_true', help='use only the note-concept columns of --out_dir (A4)')
     parser.add_argument('--mimic_dir', type=str, default=f'{home}/mimic-iv/2.2')
     parser.add_argument('--maps', type=str, default=f'{home}/maps')
     parser.add_argument('--result', type=str, required=True, help='report.json path')
@@ -353,12 +370,14 @@ def main():
     coh, x, ids, vocab, groups = load_outputs(args.out_dir)
     coh = load_mimic(coh, hosp)
     names = token_labels(vocab, groups, args.maps, hosp)
+    if args.notes_only:
+        x, vocab = notes_only(x, vocab)
     if args.model == 'runs':
         if not args.runs_dir or not args.config:
             parser.error('--model runs needs --runs_dir and --config')
         provider = RunsProvider(args.runs_dir, args.config, ids, vocab)
-        report = {'model': f'runs:{args.config}', 'input': args.out_dir, 'runs_dir': args.runs_dir,
-                  'stability_seeds': provider.seeds}
+        report = {'model': f'runs:{args.config}', 'input': args.out_dir, 'notes_only': args.notes_only,
+                  'runs_dir': args.runs_dir, 'stability_seeds': provider.seeds}
     else:
         provider = LDAProvider(x, args.n_boot, args.n_jobs)
         report = {'model': args.model, 'input': args.out_dir, 'n_boot': args.n_boot}
