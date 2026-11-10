@@ -15,7 +15,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.sparse import vstack
 from scipy.stats import pearsonr, spearmanr
 from sklearn.decomposition import LatentDirichletAllocation
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 from statsmodels.discrete.discrete_model import Logit
 from statsmodels.duration.hazard_regression import PHReg
 
@@ -258,8 +258,16 @@ def base_cov(coh):
     return np.column_stack([coh.age.values.astype(float), (coh.gender == 'F').values.astype(float)])
 
 
-def discrimination(feat, cohs, names):
-    # feat / cohs: dicts with 'dev', 'test', 'temporal_test'; models fitted on dev, evaluated on held-out splits
+def ratio_ci(fit, names, offset=0):
+    # exp(coefficient) with 95% CI for the representation covariates (they come first, after any intercept)
+    ci = fit.conf_int()
+    return {n: [round(float(np.exp(fit.params[offset + i])), 3), round(float(np.exp(ci[offset + i, 0])), 3),
+                round(float(np.exp(ci[offset + i, 1])), 3)] for i, n in enumerate(names)}
+
+
+def discrimination(feat, cohs, names, preds=None):
+    # feat / cohs: dicts with 'dev', 'test', 'temporal_test'; models fitted on dev, evaluated on held-out splits.
+    # preds: optional list that receives per-patient scores on the held-out splits, for paired bootstrap comparison (0.10)
     out = {'covariates': names}
     t_dev, e_dev = survival(cohs['dev'])
     full = {s: np.column_stack([feat[s], base_cov(cohs[s])]) for s in feat}
@@ -267,15 +275,16 @@ def discrimination(feat, cohs, names):
     try:
         f = PHReg(t_dev, full['dev'], status=e_dev.astype(int)).fit()
         b = PHReg(t_dev, base['dev'], status=e_dev.astype(int)).fit()
-        ci = f.conf_int()
-        k = len(names)
-        out['death_1y'] = {'hazard_ratio_dev': {n: [round(float(np.exp(f.params[i])), 3), round(float(np.exp(ci[i, 0])), 3),
-                                                    round(float(np.exp(ci[i, 1])), 3)] for i, n in enumerate(names)}}
+        out['death_1y'] = {'hazard_ratio_dev': ratio_ci(f, names)}
         for s in ['test', 'temporal_test']:
             t, e = survival(cohs[s])
-            c_full, c_base = harrell_c(t, e, full[s] @ f.params), harrell_c(t, e, base[s] @ b.params)
+            r_full, r_base = full[s] @ f.params, base[s] @ b.params
+            c_full, c_base = harrell_c(t, e, r_full), harrell_c(t, e, r_base)
             out['death_1y'][s] = {'c_age_sex': round(c_base, 4), 'c_with_representation': round(c_full, 4),
                                   'gain': round(c_full - c_base, 4)}
+            if preds is not None:
+                preds.append(pd.DataFrame({'subject_id': cohs[s].index.values, 'split': s, 'outcome': 'death_1y',
+                                           'score_full': r_full, 'score_base': r_base, 'time': t, 'event': e.astype(int)}))
     except Exception as ex:
         out['death_1y'] = {'error': type(ex).__name__}
     for outcome, col, survivors in [('in_hospital_death', 'hospital_expire_flag', False), ('readmit_30d', 'readmit_30d', True)]:
@@ -285,15 +294,21 @@ def discrimination(feat, cohs, names):
             add1 = lambda m: np.column_stack([np.ones(len(m)), m])
             f = Logit(y['dev'], add1(full['dev'][keep['dev']])).fit(disp=0)
             b = Logit(y['dev'], add1(base['dev'][keep['dev']])).fit(disp=0)
-            res = {}
+            res = {'odds_ratio_dev': ratio_ci(f, names, offset=1)}
             for s in ['test', 'temporal_test']:
                 if min(y[s].sum(), len(y[s]) - y[s].sum()) < 10:
                     res[s] = 'fewer than 10 events'
                     continue
-                a_full = roc_auc_score(y[s], f.predict(add1(full[s][keep[s]])))
-                a_base = roc_auc_score(y[s], b.predict(add1(base[s][keep[s]])))
+                p_full, p_base = f.predict(add1(full[s][keep[s]])), b.predict(add1(base[s][keep[s]]))
+                a_full, a_base = roc_auc_score(y[s], p_full), roc_auc_score(y[s], p_base)
+                # AUPRC: descriptive only (added 2026-11-09, spec change log); a random score's AUPRC is the event rate
                 res[s] = {'auroc_age_sex': round(a_base, 4), 'auroc_with_representation': round(a_full, 4),
-                          'gain': round(a_full - a_base, 4)}
+                          'gain': round(a_full - a_base, 4), 'event_rate': round(float(y[s].mean()), 4),
+                          'auprc_age_sex': round(float(average_precision_score(y[s], p_base)), 4),
+                          'auprc_with_representation': round(float(average_precision_score(y[s], p_full)), 4)}
+                if preds is not None:
+                    preds.append(pd.DataFrame({'subject_id': cohs[s].index.values[keep[s]], 'split': s, 'outcome': outcome,
+                                               'score_full': p_full, 'score_base': p_base, 'event': y[s]}))
             out[outcome] = res
         except Exception as ex:
             out[outcome] = {'error': type(ex).__name__}
@@ -362,6 +377,8 @@ def main():
     parser.add_argument('--maps', type=str, default=f'{home}/maps')
     parser.add_argument('--result', type=str, required=True, help='report.json path')
     parser.add_argument('--theta_out', type=str, help='optional parquet of clr(theta) for the secondary cluster analysis')
+    parser.add_argument('--predictions_out', type=str,
+                        help='optional parquet of held-out outcome scores, for the paired bootstrap (compare_methods.py)')
     parser.add_argument('--n_boot', type=int, default=100)
     parser.add_argument('--n_jobs', type=int, default=-1)
     args = parser.parse_args()
@@ -382,6 +399,7 @@ def main():
         provider = LDAProvider(x, args.n_boot, args.n_jobs)
         report = {'model': args.model, 'input': args.out_dir, 'n_boot': args.n_boot}
 
+    preds = {'representation': [], 'icd_subtype': []}
     t, report['t_selection'], model = choose_t(provider)
     report['t'] = t
     if t is None:
@@ -397,7 +415,7 @@ def main():
         cohs = {'dev': coh.loc[dev_ids], 'test': coh.loc[ids['test']], 'temporal_test': coh.loc[ids['temporal_test']]}
         report['mean_theta_dev'] = [round(float(v), 4) for v in theta['dev'].mean(0)]
         report['outcomes'] = discrimination({s: theta_features(theta[s], ref) for s in cohs}, cohs,
-                                            [f'topic_{i}' for i in range(t) if i != ref])
+                                            [f'topic_{i}' for i in range(t) if i != ref], preds['representation'])
         report['outcomes']['reference_topic'] = ref
         report['outcomes']['readmission_aj_by_dominant_topic'] = {s: aj_by_dominant(theta[s], cohs[s])
                                                                   for s in ['test', 'temporal_test']}
@@ -422,7 +440,12 @@ def main():
             'temporal_test': coh.loc[ids['temporal_test']]}
     feats = {s: np.column_stack([(sub[s] == l).astype(float) for l in others]) for s in sub}
     report['icd_subtype_comparator'] = {'groups_dev': {l: small(n) for l, n in levels.items()}, 'reference': levels.index[0],
-                                        'outcomes': discrimination(feats, cohs, others)}
+                                        'outcomes': discrimination(feats, cohs, others, preds['icd_subtype'])}
+    if args.predictions_out:
+        # Patient-level scores for compare_methods.py; stays local like every other derived file
+        df = pd.concat([d.assign(model=m) for m, parts in preds.items() for d in parts], ignore_index=True)
+        duckdb.register('preds', df)
+        duckdb.sql(f"COPY preds TO '{args.predictions_out}' (FORMAT parquet)")
     os.makedirs(os.path.dirname(os.path.abspath(args.result)), exist_ok=True)
     with open(args.result, 'w') as f:
         json.dump(report, f, indent=2, default=lambda o: o.item() if hasattr(o, 'item') else str(o))

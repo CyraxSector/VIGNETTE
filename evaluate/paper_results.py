@@ -1,0 +1,336 @@
+import argparse
+import json
+import os
+import re
+import sys
+
+import matplotlib
+import matplotlib.ticker
+import numpy as np
+
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'cohort'))
+from build_cohort import LAB_BINS  # noqa: E402
+from compare_methods import ICD  # noqa: E402
+
+T_RANGE = [4, 6, 8, 10, 12, 15, 20]
+# Report key -> (row label, input)
+ROWS = {'P': ('P: GAT', 'notes + structured'), 'A1': ('A1: feed-forward', 'notes + structured'),
+        'A6': ('A6: GAT, skip connections', 'notes + structured'), 'A3': ('A3: GAT', 'structured'),
+        'A4': ('A4: GAT', 'notes only'), 'LDA_notes': ('LDA', 'notes + structured'),
+        'LDA_structured': ('LDA', 'structured')}
+SPLITS = [('test', 'Test'), ('temporal_test', 'Temporal test')]
+# Token prefix -> figure group; slots 1-3 of the reference categorical palette (light mode)
+GROUPS = {'phe': 'Diagnoses and care codes', 'hfrs': 'Diagnoses and care codes', 'goc': 'Diagnoses and care codes',
+          'dx': 'Diagnoses and care codes', 'lab': 'Labs and drugs', 'rx': 'Labs and drugs', 'note': 'Note concepts'}
+COLORS = {'Diagnoses and care codes': '#2a78d6', 'Labs and drugs': '#eb6834', 'Note concepts': '#1baf7a'}
+INK, MUTED, GRID = '#0b0b0b', '#52514e', '#e4e3df'
+
+
+def tex(s):
+    return re.sub(r'([&%#_$])', r'\\\1', str(s))
+
+
+def num(v, d=3):
+    # Adding 0.0 turns a rounded -0.0 into 0.0, so no value prints as "-0.000"
+    return '--' if v is None else f'{round(v, d) + 0.0:.{d}f}'.replace('-', '$-$')
+
+
+def signed(v, d=3):
+    return '--' if v is None else f'{round(v, d) + 0.0:+.{d}f}'.replace('-', '$-$')
+
+
+def table(head, rows, spec, caption, label, note=None):
+    # Needs booktabs and adjustbox; wide tables shrink to the text width, narrow ones keep their size
+    out = ['\\begin{table}[ht]', '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
+           '\\begin{adjustbox}{max width=\\linewidth}', f'\\begin{{tabular}}{{{spec}}}', '\\toprule',
+           ' & '.join(head) + ' \\\\', '\\midrule']
+    out += [' & '.join(r) + ' \\\\' for r in rows]
+    out += ['\\bottomrule', '\\end{tabular}', '\\end{adjustbox}']
+    if note:
+        out += ['\\par\\smallskip', f'\\parbox{{\\linewidth}}{{\\footnotesize {note}}}']
+    return '\n'.join(out + ['\\end{table}', ''])
+
+
+def row_name(key):
+    name, data = ROWS[key]
+    return f'{tex(name)} ({tex(data)})'
+
+
+def t_selection_table(reports):
+    rows = []
+    for key, r in reports.items():
+        cells = []
+        for t in T_RANGE:
+            row = r['t_selection'][str(t)]
+            v = num(row['mean_stability']) if row.get('admissible') else '--'
+            cells.append(f'\\textbf{{{v}}}' if t == r['t'] else v)
+        rows.append([row_name(key)] + cells)
+    return table(['Model'] + [f'$T={t}$' for t in T_RANGE], rows, 'l' + 'c' * len(T_RANGE),
+                 'Choice of the number of topics $T$: mean matched topic cosine of seeds 1--5 (bootstrap refits for '
+                 'LDA) against the reference fit, on validation patients.', 'tab:tselect',
+                 '-- inadmissible (a topic with mean share below 1\\% or two topics with cosine above 0.8). '
+                 'Bold: chosen $T$, the smallest admissible $T$ within 0.02 of the most stable.')
+
+
+def robustness_table(reports):
+    rows = []
+    for key, r in reports.items():
+        st = r['stability']
+        cells = [row_name(key), f"{num(st['mean_stability'])} ({min(st['topic_cosine']):.2f})",
+                 'yes' if st['accepted'] else 'no']
+        for s, _ in SPLITS:
+            rep = r['replication'][s]
+            k = sum(c >= 0.7 for c in rep['topic_cosine'])
+            cells.append(f"{k}/{len(rep['topic_cosine'])} ({min(rep['topic_cosine']):.2f})"
+                         + ('' if rep['accepted'] else '$^{\\times}$'))
+        hyp = r['coherence']['hypotheses'].values()
+        used = [h for h in hyp if h['recovered'] is not None]
+        cells.append(f"{sum(h['recovered'] for h in used)}/{len(used)}" if used else 'n/a')
+        cells.append(num(np.mean([v['npmi_top10'] for v in r['coherence']['topics'].values()]), 2))
+        conf = r['confounding_dev'].values()
+        cells.append(str(sum(c['era_flag'] != 'none' for c in conf)))
+        cells.append(str(sum(c['density_flag'] for c in conf)))
+        rows.append(cells)
+    head = ['Model', 'Stability (min)', 'Accepted', 'Replication: test', 'Replication: temporal', 'Markers',
+            'NPMI', 'Era', 'Density']
+    return table(head, rows, 'lcccccccc',
+                 'Stability, replication, coherence and confounding at the chosen $T$.', 'tab:robustness',
+                 'Stability: mean (minimum) matched topic cosine across seeds; accepted if at least 80\\% of topics '
+                 'reach 0.8 and none falls below 0.6. Replication: topics of the model re-derived on the split alone '
+                 'matched at cosine $\\geq 0.7$ (minimum cosine); $^{\\times}$ fewer than 80\\% replicated. Markers: '
+                 'pre-specified marker hypotheses recovered (n/a: no marker in the vocabulary). NPMI: mean over topics '
+                 'of the top-10 features on validation patients. Era, Density: topics flagged for coding era '
+                 '($\\eta^2 \\geq 0.06$) or for documentation density ($|\\rho| \\geq 0.5$ with the number of features).')
+
+
+def interval(lo_hi, d=3):
+    return f'{signed(lo_hi[0], d)} to {signed(lo_hi[1], d)}'
+
+
+def boot_row(comp, outcome, split):
+    return comp['bootstrap'].get(f'{outcome}/{split}', {})
+
+
+def outcomes_table(comp, keys, outcome, caption, label):
+    name = 'C-index' if outcome == 'death_1y' else 'AUROC'
+    rows = [['Age and sex only'] + [num(boot_row(comp, outcome, s).get('base')) for s, _ in SPLITS]]
+    for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'ICD-coded dementia subtype')]:
+        cells = []
+        for s, _ in SPLITS:
+            m = boot_row(comp, outcome, s).get('methods', {}).get(key)
+            cells.append('--' if m is None else f"{num(m['value'])} ({signed(m['gain'])}; {interval(m['gain_ci'])})")
+        rows.append([title] + cells)
+    return table(['Representation (with age and sex)'] + [n for _, n in SPLITS], rows, 'lcc', caption, label,
+                 f'{name} on held-out patients: value (gain over age and sex; 95\\% paired bootstrap interval, '
+                 f"{comp['n_boot']} resamples). Models fitted on development patients (train and validation); topic "
+                 'shares enter per 10 percentage points, with the most prevalent topic as reference. -- not estimable.')
+
+
+def comparison_table(comp, keys):
+    primary = comp['primary']
+    rows = []
+    for key in [k for k in keys if k != primary] + [ICD]:
+        cells = [row_name(key) if key in ROWS else 'ICD-coded dementia subtype']
+        for outcome in ['death_1y', 'readmit_30d']:
+            for s, _ in SPLITS:
+                m = boot_row(comp, outcome, s).get('methods', {}).get(key)
+                cells.append('--' if m is None else f"{signed(m['primary_minus'])} ({interval(m['primary_minus_ci'])})")
+        pref = comp['preference']
+        cells += ['yes' if pref.get(f'{primary} over {key}', {}).get('preferred') else ('n/a' if key == ICD else 'no'),
+                  'yes' if pref.get(f'{key} over {primary}', {}).get('preferred') else ('n/a' if key == ICD else 'no')]
+        rows.append(cells)
+    head = ['Compared with', '1-year death: test', 'temporal', 'Readmission: test', 'temporal',
+            f'{tex(primary)} preferred', f'Preferred over {tex(primary)}']
+    return table(head, rows, 'lcccccc', f'Comparison of the primary model ({tex(primary)}) with every other method.',
+                 'tab:compare',
+                 f'Difference in C-index (1-year death) and AUROC (30-day readmission), {tex(primary)} minus the other '
+                 'method, with 95\\% paired bootstrap interval. Preferred: the pre-specified rule (meets every '
+                 'acceptance criterion the other meets; improves replication, discrimination or marker hypotheses; '
+                 'no new red confounding flag). n/a: the ICD subtype is not a topic model.')
+
+
+def auprc_table(comp, keys):
+    outcomes = [('readmit_30d', 'Readmission'), ('in_hospital_death', 'In-hospital death')]
+    cols = [(o, s) for o, _ in outcomes for s, _ in SPLITS]
+    rows = [['Event rate (random score)'] + [num(boot_row(comp, o, s).get('event_rate')) for o, s in cols],
+            ['Age and sex only'] + [num(boot_row(comp, o, s).get('base_auprc')) for o, s in cols]]
+    for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'ICD-coded dementia subtype')]:
+        rows.append([title] + [num(boot_row(comp, o, s).get('methods', {}).get(key, {}).get('auprc')) for o, s in cols])
+    head = ['Representation (with age and sex)'] + [f'{n}: {sn.lower()}' for _, n in outcomes for _, sn in SPLITS]
+    return table(head, rows, 'lcccc', 'Area under the precision--recall curve (descriptive).', 'tab:auprc',
+                 'Added after the results were seen (specification change log, 2026-11-09); not part of the comparison '
+                 'rule. The event rate is the AUPRC of a random score. Readmission: hospital survivors.')
+
+
+def coefficients_table(r, labels):
+    o = r['outcomes']
+    rows = []
+    for t in topic_order(r):
+        if t == o['reference_topic']:
+            continue
+        cells = [tex(labels.get(str(t), f'Topic {t}'))]
+        for outcome, key in [('death_1y', 'hazard_ratio_dev'), ('readmit_30d', 'odds_ratio_dev'),
+                             ('in_hospital_death', 'odds_ratio_dev')]:
+            v = o.get(outcome, {}).get(key, {}).get(f'topic_{t}')
+            cells.append('--' if v is None else f'{v[0]:.2f} ({v[1]:.2f}--{v[2]:.2f})')
+        rows.append(cells)
+    ref = labels.get(str(o['reference_topic']), f"Topic {o['reference_topic']}")
+    return table(['Topic', 'HR 1-year death', 'OR 30-day readmission', 'OR in-hospital death'], rows, 'lccc',
+                 'Outcome models of the primary model (P): coefficients per 10 percentage points of topic share.',
+                 'tab:coefficients',
+                 f'Relative to the reference topic ({tex(ref)}), adjusted for age and sex; fitted on development '
+                 'patients, with 95\\% confidence intervals. HR: hazard ratio (Cox). OR: odds ratio (logistic; '
+                 'readmission in hospital survivors).')
+
+
+def topic_order(r):
+    return list(np.argsort(-np.array(r['mean_theta_dev'])))
+
+
+def topics_table(r, labels):
+    hr = r['outcomes']['death_1y'].get('hazard_ratio_dev', {})
+    ref = r['outcomes']['reference_topic']
+    aj = r['outcomes']['readmission_aj_by_dominant_topic']['temporal_test']
+    rows = []
+    for t in topic_order(r):
+        h = hr.get(f'topic_{t}')
+        cif = aj.get(str(t), {}).get('cif_30d')
+        rows.append([tex(labels.get(str(t), f'Topic {t}')), f"{100 * r['mean_theta_dev'][t]:.0f}\\%",
+                     f"{r['stability']['topic_cosine'][t]:.2f}",
+                     f"{r['replication']['test']['topic_cosine'][t]:.2f}",
+                     f"{r['replication']['temporal_test']['topic_cosine'][t]:.2f}",
+                     f"{r['coherence']['topics'][str(t)]['npmi_top10']:.2f}",
+                     'reference' if t == ref else f'{h[0]:.2f} ({h[1]:.2f}--{h[2]:.2f})',
+                     '--' if cif is None else f'{100 * cif:.1f}\\%'])
+    head = ['Topic', 'Share', 'Stability', 'Repl.\\ test', 'Repl.\\ temporal', 'NPMI', 'HR 1-year death (95\\% CI)',
+            '30-day readmission']
+    return table(head, rows, 'lccccccc', 'Topics of the primary model (P, $T=4$).', 'tab:topics',
+                 'Topic labels are provisional, pending clinical review. Share: mean topic share in development patients. '
+                 'Stability and replication: matched topic cosine. HR: hazard ratio of 1-year death per 10 percentage '
+                 'points of topic share in place of the reference topic, adjusted for age and sex (development '
+                 'patients). 30-day readmission: Aalen--Johansen cumulative incidence with death as competing risk, '
+                 'in temporal-test survivors grouped by their dominant topic (-- fewer than 10 events or non-events).')
+
+
+def grid_table(grid):
+    names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections'}
+    rows = []
+    for e, g in grid.items():
+        sel = g['selected']
+        best = next(r for r in g['runs'] if all(r[k] == v for k, v in sel.items()))
+        adm = sum(r['admissible'] for r in g['runs'])
+        rows.append([tex(names.get(e, e)), f"{sel['lr']:g}", f"{sel['dropout']:g}", f"{sel['mask_rate']:g}",
+                     f"{sel['theta_dropout']:g}", num(best['val_completion']), str(best['best_epoch']),
+                     f"{adm}/{len(g['runs'])}"])
+    head = ['Encoder', 'Learning rate', 'Dropout', 'Mask rate', '$\\theta$ dropout', 'Completion', 'Best epoch',
+            'Admissible']
+    return table(head, rows, 'lccccccc', 'Hyperparameters selected by validation document completion ($T=8$, seed 0).',
+                 'tab:grid', 'Completion: mean log-likelihood of 20\\% hidden tokens per validation patient (higher is '
+                 'better). Admissible: grid points meeting the admissibility rule.')
+
+
+def z_range(b):
+    # Lab tokens name the upper edge of their z-score bin (cohort/build_cohort.py)
+    if b == '>10':
+        return 'z > 10'
+    i = LAB_BINS.index(float(b))
+    return f'z < {b}' if i == 0 else f'z {LAB_BINS[i - 1]:g} to {float(b):g}'
+
+
+def pretty(token, label, overrides, width=36):
+    if token in overrides:
+        return overrides[token]
+    label = re.sub(r' \(note\)', '', label)
+    label = re.sub(r' \(\w+\) z-bin \((>?-?[\d.]+)\)', lambda m: f' ({z_range(m.group(1))})', label)
+    return label if len(label) <= width else label[:width - 1].rstrip(' ,') + '…'
+
+
+def topic_figure(r, labels, overrides, path, n=10):
+    order = topic_order(r)
+    fig, axes = plt.subplots(2, 2, figsize=(7.2, 7.6))
+    lifts = [tok['lift'] for t in order for tok in r['coherence']['topics'][str(t)]['tokens'][:n]]
+    lo, hi = 1, max(lifts) * 1.3
+    for ax, t in zip(axes.ravel(), order):
+        # Top features by the harness's relevance ranking, drawn in order of lift
+        toks = sorted(r['coherence']['topics'][str(t)]['tokens'][:n], key=lambda tok: tok['lift'])
+        y = np.arange(len(toks))
+        colors = [COLORS[GROUPS[tok['token'].split(':')[0]]] for tok in toks]
+        ax.barh(y, [tok['lift'] - lo for tok in toks], left=lo, height=0.62, color=colors, edgecolor='white', linewidth=1)
+        ax.set_yticks(y, [pretty(tok['token'], tok['label'], overrides) for tok in toks], fontsize=7, color=INK)
+        ax.set_xscale('log')
+        ax.set_xlim(lo, hi)
+        ax.set_xticks([1, 2, 5, 10, 20], ['1', '2', '5', '10', '20'], fontsize=7, color=MUTED)
+        ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+        ax.tick_params(axis='y', length=0)
+        ax.tick_params(axis='x', colors=MUTED, length=3)
+        ax.grid(axis='x', color=GRID, linewidth=0.6)
+        ax.set_axisbelow(True)
+        for side in ['top', 'right', 'left']:
+            ax.spines[side].set_visible(False)
+        ax.spines['bottom'].set_color(GRID)
+        # Placeholder that reserves the title's space; the title is drawn after layout (below)
+        ax.set_title(' ', fontsize=8.5)
+    fig.supxlabel('Lift: probability in the topic / overall frequency (log scale)', fontsize=7.5, color=MUTED)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in COLORS.values()]
+    fig.legend(handles, list(COLORS), loc='upper center', ncol=3, frameon=False, fontsize=7.5)
+    fig.tight_layout(rect=(0, 0, 1, 0.965))
+    # Titles start at the left edge of the feature labels, so long titles fit within the figure
+    renderer = fig.canvas.get_renderer()
+    to_fig = fig.transFigure.inverted()
+    for ax, t in zip(axes.ravel(), order):
+        left = min(lab.get_window_extent(renderer).x0 for lab in ax.get_yticklabels())
+        x, y = to_fig.transform((left, ax.get_window_extent(renderer).y1))
+        fig.text(x, y + 0.012, f"{labels.get(str(t), f'Topic {t}')} ({100 * r['mean_theta_dev'][t]:.0f}%)",
+                 fontsize=8.5, color=INK, fontweight='bold', va='bottom')
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Write step-4 result tables and the topic figure')
+    parser.add_argument('--step4_dir', type=str, required=True,
+                        help='holds reports/<key>.json for every row of ROWS, comparison.json and runs/grid/prodlda/')
+    parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}}')
+    parser.add_argument('--out_dir', type=str, required=True)
+    args = parser.parse_args(argv)
+    reports = {}
+    for key in ROWS:
+        with open(os.path.join(args.step4_dir, 'reports', f'{key}.json')) as f:
+            reports[key] = json.load(f)
+    with open(os.path.join(args.step4_dir, 'comparison.json')) as f:
+        comp = json.load(f)
+    with open(os.path.join(args.step4_dir, 'runs', 'grid', 'prodlda', 'grid_summary.json')) as f:
+        grid = json.load(f)
+    labels = {}
+    if args.labels:
+        with open(args.labels) as f:
+            labels = json.load(f)
+    os.makedirs(args.out_dir, exist_ok=True)
+    p, keys = reports['P'], list(ROWS)
+    tables = {
+        'tab_tselect.tex': t_selection_table(reports),
+        'tab_robustness.tex': robustness_table(reports),
+        'tab_death.tex': outcomes_table(comp, keys, 'death_1y', '1-year mortality.', 'tab:death'),
+        'tab_readmission.tex': outcomes_table(comp, keys, 'readmit_30d', '30-day readmission (hospital survivors).',
+                                              'tab:readmission'),
+        'tab_inhospital.tex': outcomes_table(comp, keys, 'in_hospital_death',
+                                             'In-hospital death (weak evidence: diagnoses are coded over the whole stay).',
+                                             'tab:inhospital'),
+        'tab_compare.tex': comparison_table(comp, keys),
+        'tab_auprc.tex': auprc_table(comp, keys),
+        'tab_coefficients.tex': coefficients_table(p, labels.get('topics', {})),
+        'tab_topics.tex': topics_table(p, labels.get('topics', {})),
+        'tab_grid.tex': grid_table(grid),
+    }
+    for name, text in tables.items():
+        with open(os.path.join(args.out_dir, name), 'w') as f:
+            f.write(text)
+    topic_figure(p, labels.get('topics', {}), labels.get('tokens', {}), os.path.join(args.out_dir, 'fig_topics.pdf'))
+    print(f"{len(tables)} tables and fig_topics.pdf written to {args.out_dir}")
+
+
+if __name__ == '__main__':
+    main()

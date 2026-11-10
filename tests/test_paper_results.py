@@ -1,0 +1,162 @@
+"""
+Result tables and topic figure from hand-built harness reports (no real data).
+"""
+import json
+import os
+
+import pytest
+
+import paper_results
+from paper_results import ICD, ROWS, T_RANGE, pretty, z_range
+
+
+def report(t=6, stab=0.9, rep_cos=((0.9, 0.8), (0.75, 0.6)), shares=(0.3, 0.7), notes_only=False, gain=0.05):
+    tokens = [{'token': 'phe:401', 'label': 'Hypertension', 'beta': 0.1, 'lift': 3.0},
+              {'token': 'lab:50912_(3)', 'label': 'Creatinine (Blood) z-bin (3)', 'beta': 0.05, 'lift': 2.0},
+              {'token': 'note:C1', 'label': 'Fall (note)', 'beta': 0.02, 'lift': 6.0}]
+    sel = {str(k): ({'admissible': True, 'mean_stability': 0.5 + k / 100} if k <= 6 else {'admissible': False})
+           for k in T_RANGE}
+    sel[str(t)]['mean_stability'] = stab
+    hyp = {'cardiometabolic_vascular': {'recovered': None if notes_only else True},
+           'neuropsychiatric': {'recovered': None if notes_only else False}}
+    out = lambda m: {s: {f'{m}_age_sex': 0.6, f'{m}_with_representation': 0.6 + gain, 'gain': gain}
+                     for s in ['test', 'temporal_test']}
+    return {
+        't': t, 't_selection': sel,
+        'stability': {'mean_stability': stab, 'topic_cosine': [0.95, 0.85], 'accepted': True},
+        'replication': {s: {'topic_cosine': list(c), 'accepted': min(c) >= 0.7}
+                        for s, c in zip(['test', 'temporal_test'], rep_cos)},
+        'coherence': {'topics': {'0': {'npmi_top10': 0.1, 'tokens': tokens}, '1': {'npmi_top10': 0.3, 'tokens': tokens}},
+                      'hypotheses': hyp},
+        'confounding_dev': {'0': {'era_flag': 'report', 'density_flag': False},
+                            '1': {'era_flag': 'none', 'density_flag': True}},
+        'mean_theta_dev': list(shares),
+        'outcomes': {'death_1y': {**out('c'), 'hazard_ratio_dev': {'topic_0': [1.2, 1.1, 1.3]}},
+                     'readmit_30d': {**out('auroc'), 'odds_ratio_dev': {'topic_0': [0.8, 0.7, 0.9]}},
+                     'in_hospital_death': {'error': 'PerfectSeparationError'},
+                     'reference_topic': 1,
+                     'readmission_aj_by_dominant_topic': {'temporal_test': {'0': {'cif_30d': 0.123},
+                                                                            '1': {'cif_30d': None}}}},
+        'icd_subtype_comparator': {'outcomes': {'death_1y': out('c'), 'readmit_30d': out('auroc'),
+                                                'in_hospital_death': out('auroc')}},
+    }
+
+
+def comparison():
+    keys = list(ROWS) + [ICD]
+    boot = {}
+    for outcome in ['death_1y', 'readmit_30d', 'in_hospital_death']:
+        for split in ['test', 'temporal_test']:
+            if outcome == 'in_hospital_death' and split == 'temporal_test':
+                continue
+            methods = {}
+            for i, k in enumerate(keys):
+                g = 0.05 - 0.01 * i
+                methods[k] = {'value': 0.6 + g, 'gain': g, 'gain_ci': [g - 0.02, g + 0.02]}
+                if k != 'P':
+                    methods[k].update({'primary_minus': 0.05 - g, 'primary_minus_ci': [0.04 - g, 0.06 - g]})
+                if outcome != 'death_1y':
+                    methods[k]['auprc'] = 0.2 + g
+            boot[f'{outcome}/{split}'] = {'base': 0.6, 'methods': methods}
+            if outcome != 'death_1y':
+                boot[f'{outcome}/{split}'].update({'event_rate': 0.12, 'base_auprc': 0.15})
+    pref = {f'P over {k}': {'preferred': k == 'LDA_notes'} for k in ROWS if k != 'P'}
+    pref.update({f'{k} over P': {'preferred': k == 'A3'} for k in ROWS if k != 'P'})
+    return {'primary': 'P', 'n_boot': 1000, 'bootstrap': boot, 'preference': pref}
+
+
+@pytest.fixture
+def written(tmp_path):
+    step4 = tmp_path / 'step4'
+    (step4 / 'reports').mkdir(parents=True)
+    (step4 / 'runs' / 'grid' / 'prodlda').mkdir(parents=True)
+    for key in ROWS:
+        r = report(notes_only=key == 'A4', gain=0.01 * (list(ROWS).index(key) + 1))
+        (step4 / 'reports' / f'{key}.json').write_text(json.dumps(r))
+    (step4 / 'comparison.json').write_text(json.dumps(comparison()))
+    runs = [{'lr': 0.001, 'dropout': 0.1, 'mask_rate': 0.1, 'theta_dropout': 0.0, 'val_completion': -6.3,
+             'best_epoch': 120, 'admissible': True},
+            {'lr': 0.002, 'dropout': 0.1, 'mask_rate': 0.1, 'theta_dropout': 0.2, 'val_completion': -6.25,
+             'best_epoch': 80, 'admissible': False}]
+    grid = {'gat': {'runs': runs, 'selected': {k: runs[0][k] for k in ['lr', 'dropout', 'mask_rate', 'theta_dropout']}}}
+    (step4 / 'runs' / 'grid' / 'prodlda' / 'grid_summary.json').write_text(json.dumps(grid))
+    labels = tmp_path / 'labels.json'
+    labels.write_text(json.dumps({'topics': {'0': 'Falls & trauma', '1': 'Cardiac'}, 'tokens': {}}))
+    out = tmp_path / 'out'
+    paper_results.main(['--step4_dir', str(step4), '--labels', str(labels), '--out_dir', str(out)])
+    return {f: (out / f).read_text() for f in os.listdir(out) if f.endswith('.tex')}, out
+
+
+def body(text):
+    return [line for line in text.splitlines() if line.endswith('\\\\')]
+
+
+def test_t_selection_marks_chosen_and_inadmissible(written):
+    rows = body(written[0]['tab_tselect.tex'])
+    assert rows[1] == 'P: GAT (notes + structured) & 0.540 & \\textbf{0.900} & -- & -- & -- & -- & -- \\\\', \
+        'columns follow T_RANGE; chosen T bold; inadmissible T as --'
+    assert len(rows) == 1 + len(ROWS)
+
+
+def test_robustness_counts(written):
+    rows = body(written[0]['tab_robustness.tex'])
+    p = rows[1].split(' & ')
+    # Stability (min), accepted, replication k/n (min cosine) with a mark when not accepted, markers, NPMI, flags
+    assert p[1:] == ['0.900 (0.85)', 'yes', '2/2 (0.80)', '1/2 (0.60)$^{\\times}$', '1/2', '0.20', '1', '1 \\\\']
+    a4 = rows[1 + list(ROWS).index('A4')].split(' & ')
+    assert a4[5] == 'n/a', 'no marker in the vocabulary is not applicable, not 0/0'
+
+
+def test_outcomes_rows(written):
+    rows = body(written[0]['tab_death.tex'])
+    assert rows[1] == 'Age and sex only & 0.600 & 0.600 \\\\'
+    assert rows[2] == 'P: GAT (notes + structured) & 0.650 (+0.050; +0.030 to +0.070) & 0.650 (+0.050; +0.030 to +0.070) \\\\'
+    assert rows[-1] == ('ICD-coded dementia subtype & 0.580 ($-$0.020; $-$0.040 to +0.000) & '
+                        '0.580 ($-$0.020; $-$0.040 to +0.000) \\\\')
+    assert body(written[0]['tab_inhospital.tex'])[2].endswith('& --  \\\\'.replace('  ', ' ')), \
+        'a split without a result shows --'
+
+
+def test_comparison_and_preference(written):
+    rows = body(written[0]['tab_compare.tex'])
+    a1 = rows[1].split(' & ')
+    assert a1[0] == 'A1: feed-forward (notes + structured)' and a1[1] == '+0.010 (+0.000 to +0.020)'
+    assert a1[5:] == ['no', 'no \\\\']
+    assert rows[1 + list(ROWS)[1:].index('LDA_notes')].split(' & ')[5] == 'yes'
+    assert rows[1 + list(ROWS)[1:].index('A3')].endswith('& no & yes \\\\')
+    assert rows[-1].startswith('ICD-coded dementia subtype') and rows[-1].endswith('& n/a & n/a \\\\')
+
+
+def test_auprc_and_coefficients(written):
+    rows = body(written[0]['tab_auprc.tex'])
+    assert rows[1] == 'Event rate (random score) & 0.120 & 0.120 & 0.120 & -- \\\\'
+    assert rows[2] == 'Age and sex only & 0.150 & 0.150 & 0.150 & -- \\\\'
+    assert rows[3] == 'P: GAT (notes + structured) & 0.250 & 0.250 & 0.250 & -- \\\\'
+    rows = body(written[0]['tab_coefficients.tex'])
+    assert rows[1:] == ['Falls \\& trauma & 1.20 (1.10--1.30) & 0.80 (0.70--0.90) & -- \\\\'], \
+        'reference topic left out; a failed model shows --'
+
+
+def test_topics_table_order_reference_and_suppression(written):
+    rows = body(written[0]['tab_topics.tex'])
+    # Ordered by share: topic 1 (70%) first; it is the reference; its CIF is suppressed
+    assert rows[1] == 'Cardiac & 70\\% & 0.85 & 0.80 & 0.60 & 0.30 & reference & -- \\\\'
+    assert rows[2] == 'Falls \\& trauma & 30\\% & 0.95 & 0.90 & 0.75 & 0.10 & 1.20 (1.10--1.30) & 12.3\\% \\\\'
+
+
+def test_grid_table_and_negative_numbers(written):
+    rows = body(written[0]['tab_grid.tex'])
+    assert rows[1] == 'E2: GAT & 0.001 & 0.1 & 0.1 & 0 & $-$6.300 & 120 & 1/2 \\\\', \
+        'completion and best epoch of the selected run, typeset with a minus sign'
+
+
+def test_figure_written(written):
+    assert (written[1] / 'fig_topics.pdf').stat().st_size > 0
+
+
+def test_labels():
+    assert z_range('0.5') == 'z -0.5 to 0.5' and z_range('-10') == 'z < -10' and z_range('>10') == 'z > 10'
+    assert pretty('lab:51279_(-1)', 'Red Blood Cells (Blood) z-bin (-1)', {}) == 'Red Blood Cells (z -3 to -1)'
+    assert pretty('note:C1', 'Fall (note)', {}) == 'Fall'
+    assert pretty('rx:x', 'x' * 50, {}) == 'x' * 35 + '…'
+    assert pretty('rx:x', 'x' * 50, {'rx:x': 'short'}) == 'short'

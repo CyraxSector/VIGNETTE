@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy.sparse import csr_matrix
-from sklearn.metrics import adjusted_rand_score
+from sklearn.metrics import adjusted_rand_score, roc_auc_score
 from statsmodels.duration.survfunc import SurvfuncRight
 
 from harness import (LatentClass, aalen_johansen, cramers_v, eta_squared, jaccard_match, outcomes, prediction_strength,
@@ -158,6 +158,40 @@ def test_icd_subtype_grouping():
 def test_theta_features_drop_reference_and_scale():
     theta = np.array([[0.5, 0.3, 0.2], [0.1, 0.1, 0.8]])
     assert np.allclose(theta_features(theta, 0), [[3, 2], [1, 8]])
+
+
+def test_discrimination_ratios_auprc_and_predictions():
+    from topic_harness import discrimination
+    r = np.random.default_rng(1)
+
+    def cohort(n, offset):
+        x = r.normal(size=n)
+        dead = r.random(n) < 1 / (1 + np.exp(-(x - 1)))
+        coh = pd.DataFrame({'age': r.integers(60, 95, n), 'gender': r.choice(['F', 'M'], n),
+                            'days_to_death': np.where(dead, r.uniform(1, 300, n), np.nan),
+                            'hospital_expire_flag': (r.random(n) < 1 / (1 + np.exp(-(x - 2)))).astype(int),
+                            'readmit_30d': (r.random(n) < 1 / (1 + np.exp(-(x - 1.5)))).astype(int)},
+                           index=pd.Index(np.arange(n) + offset, name='subject_id'))
+        return coh, x[:, None]
+
+    cohs, feat = {}, {}
+    for s, n, o in [('dev', 1500, 0), ('test', 400, 10000), ('temporal_test', 500, 20000)]:
+        cohs[s], feat[s] = cohort(n, o)
+    preds = []
+    out = discrimination(feat, cohs, ['x'], preds)
+    assert out['death_1y']['hazard_ratio_dev']['x'][0] > 1.5
+    assert out['readmit_30d']['odds_ratio_dev']['x'][1] > 1, 'odds ratio with 95% CI for the binary outcomes'
+    res = out['readmit_30d']['test']
+    survivors = cohs['test'].hospital_expire_flag.values == 0
+    assert res['event_rate'] == round(float(cohs['test'].readmit_30d.values[survivors].mean()), 4)
+    assert res['auprc_with_representation'] > res['auprc_age_sex'] and res['auprc_with_representation'] > res['event_rate']
+    df = pd.concat(preds)
+    part = df[(df.outcome == 'readmit_30d') & (df.split == 'test')]
+    assert part.subject_id.tolist() == cohs['test'].index[survivors].tolist(), 'readmission is scored in survivors only'
+    assert roc_auc_score(part.event, part.score_full) == pytest.approx(res['auroc_with_representation'], abs=1e-4)
+    death = df[(df.outcome == 'death_1y') & (df.split == 'temporal_test')]
+    assert len(death) == 500 and harrell_c(death.time.values, death.event.values, death.score_full.values) == \
+        pytest.approx(out['death_1y']['temporal_test']['c_with_representation'], abs=1e-4)
 
 
 def test_notes_only_keeps_note_columns_in_order():
