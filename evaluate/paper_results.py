@@ -62,17 +62,31 @@ def row_name(key):
 def t_selection_table(reports):
     rows = []
     for key, r in reports.items():
+        sel = {t: r['t_selection'][str(t)] for t in T_RANGE}
+        stab = {t: s['mean_stability'] for t, s in sel.items() if s.get('admissible')}
+        best = max(stab, key=stab.get)
         cells = []
         for t in T_RANGE:
-            row = r['t_selection'][str(t)]
-            v = num(row['mean_stability']) if row.get('admissible') else '--'
-            cells.append(f'\\textbf{{{v}}}' if t == r['t'] else v)
-        rows.append([row_name(key)] + cells)
-    return table(['Model'] + [f'$T={t}$' for t in T_RANGE], rows, 'l' + 'c' * len(T_RANGE),
-                 'Choice of the number of topics $T$: mean matched topic cosine of seeds 1--5 (bootstrap refits for '
-                 'LDA) against the reference fit, on validation patients.', 'tab:tselect',
+            if t not in stab:
+                cells.append('--')
+                continue
+            v = num(stab[t])
+            if t == r['t']:
+                v = f'\\textbf{{{v}}}'
+            if t == best and t != r['t']:
+                v += '$^{\\dagger}$'
+            if sel[t].get('topic_cosine'):
+                v += f' ({num(np.std(sel[t]["topic_cosine"], ddof=1))})'
+            cells.append(v)
+        rows.append([row_name(key)] + cells + [num(stab[best] - 0.02)])
+    return table(['Model'] + [f'$T={t}$' for t in T_RANGE] + ['Cut-off'], rows, 'l' + 'c' * (len(T_RANGE) + 1),
+                 'Choice of the number of topics $T$: topic stability, the matched cosine of seeds 1--5 (bootstrap '
+                 'refits for LDA) against the reference fit on validation patients, as mean (SD) over the $T$ topics.',
+                 'tab:tselect',
                  '-- inadmissible (a topic with mean share below 1\\% or two topics with cosine above 0.8). '
-                 'Bold: chosen $T$, the smallest admissible $T$ within 0.02 of the most stable.')
+                 '$\\dagger$ most stable admissible $T$. Cut-off: its mean minus 0.02. Bold: chosen $T$, the smallest '
+                 'admissible $T$ with mean at or above the cut-off. The SD describes how stability varies between '
+                 'topics, not the uncertainty of the mean.')
 
 
 def robustness_table(reports):

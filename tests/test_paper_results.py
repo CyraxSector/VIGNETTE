@@ -16,7 +16,7 @@ def report(t=6, stab=0.9, rep_cos=((0.9, 0.8), (0.75, 0.6)), shares=(0.3, 0.7), 
               {'token': 'note:C1', 'label': 'Fall (note)', 'beta': 0.02, 'lift': 6.0}]
     sel = {str(k): ({'admissible': True, 'mean_stability': 0.5 + k / 100} if k <= 6 else {'admissible': False})
            for k in T_RANGE}
-    sel[str(t)]['mean_stability'] = stab
+    sel[str(t)].update(mean_stability=stab, topic_cosine=[0.95, 0.85])
     hyp = {'cardiometabolic_vascular': {'recovered': None if notes_only else True},
            'neuropsychiatric': {'recovered': None if notes_only else False}}
     out = lambda m: {s: {f'{m}_age_sex': 0.6, f'{m}_with_representation': 0.6 + gain, 'gain': gain}
@@ -93,9 +93,19 @@ def body(text):
 
 def test_t_selection_marks_chosen_and_inadmissible(written):
     rows = body(written[0]['tab_tselect.tex'])
-    assert rows[1] == 'P: GAT (notes + structured) & 0.540 & \\textbf{0.900} & -- & -- & -- & -- & -- \\\\', \
-        'columns follow T_RANGE; chosen T bold; inadmissible T as --'
+    assert rows[1] == 'P: GAT (notes + structured) & 0.540 & \\textbf{0.900} (0.071) & -- & -- & -- & -- & -- & 0.880 \\\\', \
+        'columns follow T_RANGE; chosen T bold with SD over topics; inadmissible T as --; cut-off last'
     assert len(rows) == 1 + len(ROWS)
+
+
+def test_t_selection_marks_most_stable_when_not_chosen():
+    sel = {str(t): {'admissible': False} for t in T_RANGE}
+    sel['4'] = {'admissible': True, 'mean_stability': 0.892, 'topic_cosine': [0.888, 0.911, 0.802, 0.965]}
+    sel['8'] = {'admissible': True, 'mean_stability': 0.911, 'topic_cosine': [0.9, 0.92]}
+    p = body(paper_results.t_selection_table({'P': {'t': 4, 't_selection': sel}}))[1].split(' & ')
+    assert p[1] == '\\textbf{0.892} (0.068)'
+    assert p[3] == '0.911$^{\\dagger}$ (0.014)'
+    assert p[-1] == '0.891 \\\\'
 
 
 def test_robustness_counts(written):
