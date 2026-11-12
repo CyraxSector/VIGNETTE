@@ -179,6 +179,30 @@ def test_rederive_manifest(tmp_path):
         make_manifest.parse_chosen('B=4')
 
 
+def test_export_only_selected_builds(tmp_path):
+    write_build(tmp_path / 'src_cmp', VOCAB, 2)
+    out = tmp_path / 'bundle_cmp'
+    export_bundle.main(['--only', f'comparison={tmp_path / "src_cmp"}', '--out_dir', str(out)])
+    assert sorted(os.listdir(out)) == ['SHA256SUMS', 'bundle.json', 'comparison']
+    assert json.load(open(out / 'comparison' / 'vocab.json')) == VOCAB
+
+
+def test_comparison_manifest(tmp_path):
+    runs = tmp_path / 'runs'
+    for t in [4, 8]:
+        d = runs / 'P' / f'T{t}' / 'seed0'
+        d.mkdir(parents=True)
+        (d / 'run.json').write_text(json.dumps({'config': {'encoder': 'gat', 'lr': 0.001 * t}}))
+    manifest = tmp_path / 'cmp.json'
+    make_manifest.main(['comparison', '--out', str(manifest), '--runs_dir', str(runs)])
+    entries = {e['name']: e for e in json.load(open(manifest))}
+    assert len(entries) == 3 * 6
+    e = entries['comparison/P/T8/seed5']
+    assert e['data'] == 'comparison' and e['t'] == 8 and e['config']['lr'] == 0.008
+    assert 'steps' not in e and 'train_split' not in e, 'early stopping on comparison validation patients'
+    assert entries['comparison_first/P/T4/seed0']['data'] == 'comparison_first'
+
+
 def test_rederived_run_trains_on_its_split(bundle):
     tmp, out = bundle
     entry = {'name': 'P/T4/rederive_test', 'data': 'notes', 't': 4, 'seed': 0, 'config': TINY,

@@ -21,6 +21,8 @@ CONFIGS = {'P': ('gat', 'notes'), 'A1': ('ff', 'notes'), 'A3': ('gat', 'structur
            'A4': ('gat', 'notes_only'), 'A6': ('gat_residual', 'notes')}
 SEEDS = range(6)
 REDERIVE_SPLITS = ['test', 'temporal_test']
+# Spec 0.13 A1: the primary configuration refitted on comparison patients (status rule; first rule as sensitivity)
+COMPARISON = [('comparison', 4), ('comparison', 8), ('comparison_first', 4)]
 
 
 SHORT = {'lr': 'lr', 'dropout': 'do', 'mask_rate': 'm', 'theta_dropout': 'td'}
@@ -83,6 +85,16 @@ def rederive_entries(runs_dir, chosen):
     return entries
 
 
+def comparison_entries(runs_dir):
+    entries = []
+    for data, t in COMPARISON:
+        with open(os.path.join(runs_dir, 'P', f'T{t}', 'seed0', 'run.json')) as f:
+            ref = json.load(f)
+        entries += [{'name': f'{data}/P/T{t}/seed{s}', 'data': data, 't': t, 'seed': s, 'config': ref['config']}
+                    for s in SEEDS]
+    return entries
+
+
 def parse_chosen(text):
     chosen = {}
     for part in text.split(','):
@@ -95,7 +107,7 @@ def parse_chosen(text):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Write the cluster run manifest for one phase')
-    parser.add_argument('phase', choices=['grid', 'main', 'rederive'])
+    parser.add_argument('phase', choices=['grid', 'main', 'rederive', 'comparison'])
     parser.add_argument('--out', type=str, required=True, help='manifest JSON path')
     parser.add_argument('--runs_dir', type=str, help='local copy of the cluster runs (main, rederive)')
     parser.add_argument('--chosen', type=str, help='rederive: T chosen by the harness, e.g. P=6,A1=4')
@@ -121,6 +133,10 @@ def main(argv=None):
             print('STOP: no primary grid point is admissible (spec 0.3). No manifest written.')
             return 2
         entries = main_entries(grid, base)
+    elif args.phase == 'comparison':
+        if not args.runs_dir:
+            parser.error('comparison needs --runs_dir')
+        entries = comparison_entries(args.runs_dir)
     else:
         if not args.runs_dir or not args.chosen:
             parser.error('rederive needs --runs_dir and --chosen')

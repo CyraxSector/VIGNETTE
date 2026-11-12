@@ -121,9 +121,9 @@ def sections(out_dir):
     disc = ', '.join(f"'{s}'" for s in DISCHARGE)
     rad = ', '.join(f"'{s}'" for s in RADIOLOGY)
     rows = duckdb.sql(f"""
-        SELECT subject_id, section, text FROM '{out_dir}/discharge_sections.parquet' WHERE section IN ({disc})
+        SELECT subject_id, hadm_id, section, text FROM '{out_dir}/discharge_sections.parquet' WHERE section IN ({disc})
         UNION ALL
-        SELECT r.subject_id, r.section, r.text FROM '{out_dir}/radiology_sections.parquet' r
+        SELECT r.subject_id, r.hadm_id, r.section, r.text FROM '{out_dir}/radiology_sections.parquet' r
         JOIN '{out_dir}/cohort.parquet' c USING (subject_id)
         WHERE r.section IN ({rad}) AND r.charttime < c.admittime + INTERVAL {RADIOLOGY_HOURS} HOUR""").df()
     hpi = rows.section == 'hpi'
@@ -141,11 +141,27 @@ def strip_ros(text):
     return text
 
 
-def extract(nlp, rows, batch_size=64):
+def extract(nlp, rows, keys=('subject_id',), batch_size=64):
     out = set()
-    for sid, doc in zip(rows.subject_id, nlp.pipe(rows.text, batch_size=batch_size)):
-        out.update((int(sid), f'note:{cui}') for cui in mentions(doc))
-    return pd.DataFrame(sorted(out), columns=['subject_id', 'token'])
+    for key, doc in zip(rows[list(keys)].itertuples(index=False, name=None), nlp.pipe(rows.text, batch_size=batch_size)):
+        out.update((*map(int, key), f'note:{cui}') for cui in mentions(doc))
+    return pd.DataFrame(sorted(out), columns=[*keys, 'token'])
+
+
+def extract_incremental(nlp, rows, out_dir):
+    # Keyed by admission: build_frozen.py may move a patient to another candidate admission between rounds.
+    # Every cohort admission counts as processed, including those without any admission-time section
+    keys = ['subject_id', 'hadm_id']
+    done_path, concepts_path = f'{out_dir}/note_subjects.parquet', f'{out_dir}/note_concepts.parquet'
+    done = (duckdb.sql(f"SELECT subject_id, hadm_id FROM '{done_path}'").df() if os.path.exists(done_path)
+            else pd.DataFrame(columns=keys))
+    old = (duckdb.sql(f"SELECT * FROM '{concepts_path}'").df() if len(done) and os.path.exists(concepts_path)
+           else pd.DataFrame(columns=[*keys, 'token']))
+    seen = rows[keys].astype('int64').merge(done.astype('int64').assign(seen=True), on=keys, how='left').seen.notna()
+    new = extract(nlp, rows[~seen.values], keys)
+    cohort = duckdb.sql(f"SELECT subject_id, hadm_id FROM '{out_dir}/cohort.parquet'").df()
+    tokens = pd.concat([old, new], ignore_index=True).astype({k: 'int64' for k in keys})
+    return tokens, pd.concat([done, cohort]).astype('int64').drop_duplicates().sort_values(keys)
 
 
 def main():
@@ -162,6 +178,8 @@ def main():
     s.add_argument('--index_dir', default=f'{home}/maps/quickumls')
     s.add_argument('--out_dir', default=f'{home}/derived/vignette', help='build_cohort output directory')
     s.add_argument('--threshold', type=float, default=0.9, help='QuickUMLS Jaccard similarity threshold')
+    s.add_argument('--incremental', action='store_true',
+                   help='process only patients not in note_subjects.parquet and append (build_frozen.py)')
     args = parser.parse_args()
 
     if args.step == 'subset':
@@ -172,9 +190,15 @@ def main():
         quiet()
         nlp = build_nlp(args.index_dir, args.threshold)
         rows = sections(args.out_dir)
-        tokens = extract(nlp, rows)
+        if args.incremental:
+            tokens, subjects = extract_incremental(nlp, rows, args.out_dir)
+        else:
+            tokens = extract(nlp, rows)
         duckdb.register('t', tokens)
         duckdb.sql(f"COPY t TO '{args.out_dir}/note_concepts.parquet' (FORMAT parquet)")
+        if args.incremental:
+            duckdb.register('s', subjects)
+            duckdb.sql(f"COPY s TO '{args.out_dir}/note_subjects.parquet' (FORMAT parquet)")
         print(f'sections: {len(rows)}  patients with concepts: {tokens.subject_id.nunique()}  '
               f'distinct concepts: {tokens.token.nunique()}')
 

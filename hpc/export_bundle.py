@@ -67,11 +67,14 @@ def main(argv=None):
     parser.add_argument('--notes', type=str, default=f'{home}/vignette_abnlab_rx24_notes')
     parser.add_argument('--structured', type=str, default=f'{home}/vignette_abnlab_rx24')
     parser.add_argument('--out_dir', type=str, default=f'{home}/hpc_bundle')
+    parser.add_argument('--only', type=str, nargs='+', metavar='NAME=PATH',
+                        help='export only these builds, e.g. comparison=<dir> (spec 0.13)')
     args = parser.parse_args(argv)
     if os.path.exists(args.out_dir) and os.listdir(args.out_dir):
         raise FileExistsError('out_dir is not empty')
     os.makedirs(args.out_dir, mode=0o700, exist_ok=True)
-    summary = export({'notes': args.notes, 'structured': args.structured}, args.out_dir)
+    builds = dict(b.split('=', 1) for b in args.only) if args.only else {'notes': args.notes, 'structured': args.structured}
+    summary = export(builds, args.out_dir)
     for name, row in summary.items():
         print(f"{name}: vocab {row['vocab']}, train {row['train'][0]} patients")
     print(f'bundle written to {args.out_dir}; on the cluster check it with: sha256sum -c SHA256SUMS')

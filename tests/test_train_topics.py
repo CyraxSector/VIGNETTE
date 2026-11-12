@@ -9,6 +9,7 @@ os.environ['VIGNETTE_DEVICE'] = 'cpu'
 
 import duckdb
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 from scipy.sparse import csr_matrix
@@ -162,6 +163,23 @@ def test_cli_single_run(tmp_path):
     topics = duckdb.sql(f"SELECT * FROM '{out}/topics.parquet'").df()
     assert topics.token.tolist() == VOCAB
     np.testing.assert_allclose(topics.filter(like='beta_').sum(0), 1.0, rtol=1e-5)
+
+
+def test_apply_run_reproduces_theta(tmp_path):
+    write_split_dir(tmp_path)
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(json.dumps({'dim': 16, 'heads': 2, 'max_epochs': 3, 'warmup': 2}))
+    out = tmp_path / 'run'
+    main(['--data_dir', str(tmp_path), '--out_dir', str(out), '--config', str(cfg), '--t', '3', '--device', 'cpu'])
+    main(['--apply_run', str(out), '--data_dir', str(tmp_path), '--theta_out', str(tmp_path / 'applied.parquet'),
+          '--device', 'cpu'])
+    saved = duckdb.sql(f"SELECT * FROM '{out}/theta.parquet'").df()
+    applied = duckdb.sql(f"SELECT * FROM '{tmp_path}/applied.parquet'").df()
+    pd.testing.assert_frame_equal(saved, applied, rtol=1e-5)
+    json.dump(VOCAB[::-1], open(tmp_path / 'vocab.json', 'w'))
+    with pytest.raises(ValueError, match='vocabulary'):
+        main(['--apply_run', str(out), '--data_dir', str(tmp_path), '--theta_out', str(tmp_path / 'x.parquet'),
+              '--device', 'cpu'])
 
 
 def test_cli_grid(tmp_path):

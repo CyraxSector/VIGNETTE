@@ -22,6 +22,13 @@ DEV, TEMPORAL = '2014 - 2016', '2017 - 2019'
 #   5  ICD-9 Alzheimer's, ICD-9 delirium, fall via the GEMs, a no-map GEM code, died in hospital
 #   6  temporal test (anchor_year_group 2017 - 2019)
 #   7  vascular dementia, dies within a year of discharge
+# Patients 8-14 have no dementia code and are candidates for the comparison cohort (build_frozen.py):
+#   8  same stratum as 1; abnormal creatinine, insulin
+#   9  same stratum as 1, but an anti-dementia drug (brand name, unmapped NDC) in a later admission: excluded
+#   10 MCI code: excluded
+#   11 same stratum as 5 (ICD-9); insulin glargine with an unmapped NDC, mapped by the drug name of the ADRD build
+#   12, 13 same stratum as 6 (temporal test), both with a later admission
+#   14 same as 1 but an elective admission: different stratum
 PATIENTS = [
     (1, 'F', 80, 2150, DEV, None),
     (2, 'M', 45, 2150, DEV, None),
@@ -30,6 +37,13 @@ PATIENTS = [
     (5, 'M', 90, 2150, DEV, '2150-06-10'),
     (6, 'F', 78, 2160, TEMPORAL, None),
     (7, 'F', 88, 2150, DEV, '2151-03-01'),
+    (8, 'F', 80, 2150, DEV, None),
+    (9, 'F', 80, 2150, DEV, None),
+    (10, 'F', 81, 2150, DEV, None),
+    (11, 'M', 90, 2150, DEV, None),
+    (12, 'F', 78, 2160, TEMPORAL, None),
+    (13, 'F', 77, 2160, TEMPORAL, None),
+    (14, 'F', 80, 2150, DEV, None),
 ]
 ADMISSIONS = [
     (1, 11, '2150-03-01 08:00:00', '2150-03-05 12:00:00', 0),
@@ -40,7 +54,19 @@ ADMISSIONS = [
     (5, 51, '2150-06-01 08:00:00', '2150-06-10 12:00:00', 1),
     (6, 61, '2160-01-10 08:00:00', '2160-01-12 12:00:00', 0),
     (7, 71, '2150-09-01 08:00:00', '2150-09-05 12:00:00', 0),
+    (6, 62, '2160-05-01 08:00:00', '2160-05-02 12:00:00', 0),
+    (8, 81, '2150-04-01 08:00:00', '2150-04-03 12:00:00', 0),
+    (9, 91, '2150-04-01 08:00:00', '2150-04-03 12:00:00', 0),
+    (9, 92, '2150-07-01 08:00:00', '2150-07-03 12:00:00', 0),
+    (10, 101, '2150-04-01 08:00:00', '2150-04-03 12:00:00', 0),
+    (11, 111, '2150-06-01 08:00:00', '2150-06-04 12:00:00', 0),
+    (12, 121, '2160-02-01 08:00:00', '2160-02-03 12:00:00', 0),
+    (12, 122, '2160-06-01 08:00:00', '2160-06-03 12:00:00', 0),
+    (13, 131, '2160-03-01 08:00:00', '2160-03-03 12:00:00', 0),
+    (13, 132, '2160-07-01 08:00:00', '2160-07-03 12:00:00', 0),
+    (14, 141, '2150-04-01 08:00:00', '2150-04-03 12:00:00', 0),
 ]
+ELECTIVE_ADMISSIONS = [141]
 DIAGNOSES = [
     (1, 11, 1, 'G309', 10), (1, 11, 2, 'F0280', 10), (1, 11, 3, 'I10', 10), (1, 11, 4, 'F05', 10),
     (1, 11, 5, 'Z66', 10), (1, 11, 6, 'W19XXXA', 10), (1, 12, 1, 'G309', 10),
@@ -51,6 +77,9 @@ DIAGNOSES = [
     (5, 51, 5, 'E8889', 9), (5, 51, 6, 'V4986', 9),
     (6, 61, 1, 'G309', 10), (6, 61, 2, 'F0280', 10), (6, 61, 3, 'I10', 10),
     (7, 71, 1, 'F0150', 10),
+    (6, 62, 1, 'I10', 10), (8, 81, 1, 'I10', 10), (9, 91, 1, 'I10', 10), (9, 92, 1, 'I10', 10),
+    (10, 101, 1, 'G3184', 10), (10, 101, 2, 'I10', 10), (11, 111, 1, '4280', 9), (12, 121, 1, 'I10', 10),
+    (12, 122, 1, 'I10', 10), (13, 131, 1, 'I10', 10), (13, 132, 1, 'I10', 10), (14, 141, 1, 'I10', 10),
 ]
 # subject, hadm, itemid, charttime, value, flag
 LABS = [
@@ -60,6 +89,7 @@ LABS = [
     (5, 51, 50912, '2150-06-01 12:00:00', 3.0, 'abnormal'),
     (6, 61, 50912, '2160-01-10 12:00:00', 2.0, 'abnormal'),
     (7, 71, 50912, '2150-09-01 12:00:00', 1.5, None),
+    (8, 81, 50912, '2150-04-01 10:00:00', 3.0, 'abnormal'),
 ]
 # subject, hadm, drug, drug_type, ndc, starttime
 PRESCRIPTIONS = [
@@ -70,11 +100,14 @@ PRESCRIPTIONS = [
     (5, 51, 'Donepezil', 'MAIN', '0', '2150-06-01 09:00:00'),              # unmapped NDC: name fallback
     (5, 51, 'Insulin Glargine', 'MAIN', '00000000004', '2150-06-01 09:00:00'),
     (6, 61, 'Insulin Lispro', 'MAIN', '00000000002', '2160-01-10 09:00:00'),
+    (8, 81, 'Insulin Lispro', 'MAIN', '00000000002', '2150-04-01 09:00:00'),
+    (9, 92, 'Aricept', 'MAIN', '0', '2150-07-01 09:00:00'),
+    (11, 111, 'Insulin Glargine', 'MAIN', '0', '2150-06-01 09:00:00'),
 ]
 RX_MAP = [('00000000001', 'donepezil'), ('00000000002', 'insulin lispro'), ('00000000003', 'haloperidol'),
           ('00000000004', 'insulin glargine'), ('00000000009', 'glucose')]
 NOTE = 'Chief Complaint:\nsynthetic\nHistory of Present Illness:\nsynthetic\nDischarge Disposition:\nsynthetic\n'
-DISCHARGE = [(f'n{h}', s, h, adm, NOTE) for s, h, adm, _, _ in ADMISSIONS if h in (11, 51, 61, 71)]
+DISCHARGE = [(f'n{h}', s, h, adm, NOTE) for s, h, adm, _, _ in ADMISSIONS if h not in (12, 21, 31, 41, 92)]
 RADIOLOGY = [('r1', 1, 11, '2150-03-01 12:00:00', 'EXAMINATION: synthetic\nIMPRESSION: synthetic\n'),
              ('r2', 5, None, '2150-06-02 12:00:00', 'EXAMINATION: synthetic\nIMPRESSION: synthetic\n')]
 PHECODES = [('G309', 10, '290.11'), ('F0280', 10, '290.1'), ('F039', 10, '290.1'), ('F0150', 10, '290.12'),
@@ -105,7 +138,8 @@ def mini_mimic(tmp_path_factory):
     write(pd.DataFrame(PATIENTS, columns=['subject_id', 'gender', 'anchor_age', 'anchor_year', 'anchor_year_group', 'dod']),
           str(hosp / 'patients.csv.gz'))
     adm = pd.DataFrame(ADMISSIONS, columns=['subject_id', 'hadm_id', 'admittime', 'dischtime', 'hospital_expire_flag'])
-    adm = adm.assign(admission_type='EW EMER.', discharge_location='HOME', insurance='Other', race='UNKNOWN')
+    adm = adm.assign(admission_type=['ELECTIVE' if h in ELECTIVE_ADMISSIONS else 'EW EMER.' for h in adm.hadm_id],
+                     discharge_location='HOME', insurance='Other', race='UNKNOWN')
     write(adm, str(hosp / 'admissions.csv.gz'))
     write(pd.DataFrame(DIAGNOSES, columns=['subject_id', 'hadm_id', 'seq_num', 'icd_code', 'icd_version']),
           str(hosp / 'diagnoses_icd.csv.gz'))

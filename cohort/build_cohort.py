@@ -155,8 +155,32 @@ def assign_splits(con, temporal_groups, val_frac, test_frac, seed):
     con.execute("CREATE OR REPLACE TABLE cohort AS SELECT c.*, s.split FROM cohort c JOIN splits s USING (subject_id)")
 
 
+def load_labs(con, hosp, table, name):
+    con.execute(f"""
+        CREATE TABLE {name} AS
+        SELECT c.subject_id, c.split, CAST(l.itemid AS INT) itemid, CAST(l.valuenum AS DOUBLE) valuenum,
+               l.flag IS NOT NULL AS abnormal
+        FROM {src(hosp + '/labevents.csv.gz')} l
+        JOIN {table} c ON CAST(l.hadm_id AS BIGINT) = c.hadm_id
+        WHERE l.valuenum IS NOT NULL AND l.valuenum <> ''
+          AND CAST(l.itemid AS INT) NOT IN ({', '.join(map(str, LAB_EXCLUDE))})
+          AND CAST(l.charttime AS TIMESTAMP) < c.admittime + INTERVAL 1 DAY""")
+
+
+def load_rx(con, hosp, table, name, rx_hours):
+    con.execute(f"""
+        CREATE TABLE {name} AS
+        SELECT c.subject_id, lower(trim(p.drug)) AS drug, m.ingredients
+        FROM {src(hosp + '/prescriptions.csv.gz')} p
+        JOIN {table} c ON CAST(p.hadm_id AS BIGINT) = c.hadm_id
+        LEFT JOIN rx_map m ON m.ndc = p.ndc
+        WHERE p.drug IS NOT NULL AND coalesce(p.drug_type, '') <> 'BASE'
+        {f"AND CAST(p.starttime AS TIMESTAMP) < c.admittime + INTERVAL {rx_hours} HOUR" if rx_hours else ''}""")
+
+
 def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_tokens='all', rx_hours=0,
-                 note_concepts=None):
+                 note_concepts=None, ref='cohort'):
+    # ref: table of the admissions that fix the lab z-score statistics and the drug-name fallback (a frozen build)
     if dx_vocab == 'phecode':
         # Integer phecodes: the leaf level often splits one concept differently for ICD-9 and ICD-10
         parts = ["""SELECT DISTINCT c.subject_id, 'phe:' || split_part(m.phecode, '.', 1) AS token
@@ -178,21 +202,16 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_
         parts = ["""SELECT DISTINCT c.subject_id, 'dx' || d.icd_version || ':' || d.icd_code AS token
                     FROM cohort c JOIN dx d USING (hadm_id)"""]
     if use_labs:
-        con.execute(f"""
-            CREATE TABLE labs AS
-            SELECT c.subject_id, c.split, CAST(l.itemid AS INT) itemid, CAST(l.valuenum AS DOUBLE) valuenum,
-                   l.flag IS NOT NULL AS abnormal
-            FROM {src(hosp + '/labevents.csv.gz')} l
-            JOIN cohort c ON CAST(l.hadm_id AS BIGINT) = c.hadm_id
-            WHERE l.valuenum IS NOT NULL AND l.valuenum <> ''
-              AND CAST(l.itemid AS INT) NOT IN ({', '.join(map(str, LAB_EXCLUDE))})
-              AND CAST(l.charttime AS TIMESTAMP) < c.admittime + INTERVAL 1 DAY""")
+        load_labs(con, hosp, 'cohort', 'labs')
+        if ref != 'cohort':
+            load_labs(con, hosp, ref, 'ref_labs')
         # Lab z-score bins as in the NYU preprocessing; mean/std from the training split only
         cases = ' '.join(f"WHEN z < {b} THEN '({b})'" for b in LAB_BINS)
         parts.append(f"""
             SELECT DISTINCT l.subject_id, 'lab:' || l.itemid || '_' || CASE {cases} ELSE '(>10)' END AS token
             FROM (SELECT l.*, (l.valuenum - s.mu) / s.sd AS z FROM labs l JOIN (
-                    SELECT itemid, avg(valuenum) mu, stddev_samp(valuenum) sd FROM labs
+                    SELECT itemid, avg(valuenum) mu, stddev_samp(valuenum) sd
+                    FROM {'labs' if ref == 'cohort' else 'ref_labs'}
                     WHERE split = 'train' GROUP BY itemid HAVING stddev_samp(valuenum) > 0
                  ) s USING (itemid)) l
             {"WHERE l.abnormal" if lab_tokens == 'abnormal' else ''}""")
@@ -206,18 +225,13 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_
     elif use_meds:
         # RxNorm ingredients via NDC; base solutions of IV mixtures are dropped
         con.execute(f"CREATE TABLE rx_map AS SELECT * FROM read_csv('{rx_map}', header=true, all_varchar=true)")
-        con.execute(f"""
-            CREATE TABLE rx AS
-            SELECT c.subject_id, lower(trim(p.drug)) AS drug, m.ingredients
-            FROM {src(hosp + '/prescriptions.csv.gz')} p
-            JOIN cohort c ON CAST(p.hadm_id AS BIGINT) = c.hadm_id
-            LEFT JOIN rx_map m ON m.ndc = p.ndc
-            WHERE p.drug IS NOT NULL AND coalesce(p.drug_type, '') <> 'BASE'
-            {f"AND CAST(p.starttime AS TIMESTAMP) < c.admittime + INTERVAL {rx_hours} HOUR" if rx_hours else ''}""")
+        load_rx(con, hosp, 'cohort', 'rx', rx_hours)
+        if ref != 'cohort':
+            load_rx(con, hosp, ref, 'ref_rx', rx_hours)
         # Rows without a mapped NDC take the most common ingredients of the same drug name
-        con.execute("""
+        con.execute(f"""
             CREATE TABLE rx_by_name AS
-            SELECT drug, ingredients FROM (SELECT drug, ingredients, count(*) n FROM rx
+            SELECT drug, ingredients FROM (SELECT drug, ingredients, count(*) n FROM {'rx' if ref == 'cohort' else 'ref_rx'}
                                            WHERE ingredients IS NOT NULL GROUP BY 1, 2)
             QUALIFY row_number() OVER (PARTITION BY drug ORDER BY n DESC, ingredients) = 1""")
         con.execute("""
@@ -231,7 +245,8 @@ def build_tokens(con, hosp, dx_vocab, use_labs, use_meds, rx_vocab, rx_map, lab_
             FROM (SELECT subject_id, unnest(string_split(ingredients, ';')) AS i FROM rx WHERE ingredients IS NOT NULL)""")
     if note_concepts:
         # UMLS concepts from admission-time note sections (note_concepts.py)
-        parts.append(f"""SELECT CAST(subject_id AS BIGINT) subject_id, token FROM '{note_concepts}'
+        paths = [note_concepts] if isinstance(note_concepts, str) else list(note_concepts)
+        parts.append(f"""SELECT CAST(subject_id AS BIGINT) subject_id, token FROM read_parquet({paths})
                          WHERE CAST(subject_id AS BIGINT) IN (SELECT subject_id FROM cohort)""")
     con.execute("CREATE TABLE tokens AS " + '\nUNION\n'.join(parts))
 
@@ -295,7 +310,8 @@ def export_notes(con, out_dir):
         rows = to_long(notes, sections)
         con.execute(f"""CREATE TABLE {table}_sections (note_id VARCHAR, subject_id BIGINT, hadm_id BIGINT,
                         section VARCHAR, text VARCHAR, n_chars INT)""")
-        con.executemany(f"INSERT INTO {table}_sections VALUES (?, ?, ?, ?, ?, ?)", rows)
+        if rows:
+            con.executemany(f"INSERT INTO {table}_sections VALUES (?, ?, ?, ?, ?, ?)", rows)
         con.execute(f"""COPY (SELECT s.*, n.charttime FROM {table}_sections s JOIN {table} n USING (note_id))
                         TO '{out_dir}/{table}_sections.parquet' (FORMAT parquet)""")
         hs = header_stats((n[3] for n in notes), sections)

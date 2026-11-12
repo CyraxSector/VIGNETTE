@@ -157,10 +157,7 @@ def write_parquet(df, path):
     duckdb.unregister('out_df')
 
 
-def save_run(out_dir, model, info, cfg, t, seed, x, ids, vocab, device, extra=None):
-    # Method output of theta for every patient and beta per topic; run.json is written last and marks a finished run
-    os.makedirs(out_dir, exist_ok=True)
-    torch.save(model.state_dict(), f'{out_dir}/model.pt')
+def theta_frame(model, x, ids, t, device):
     cols = [f'theta_{i}' for i in range(t)]
     parts = []
     for s in x:
@@ -170,7 +167,14 @@ def save_run(out_dir, model, info, cfg, t, seed, x, ids, vocab, device, extra=No
         if s in ids:
             df.insert(0, 'subject_id', ids[s])
         parts.append(df)
-    write_parquet(pd.concat(parts, ignore_index=True), f'{out_dir}/theta.parquet')
+    return pd.concat(parts, ignore_index=True)
+
+
+def save_run(out_dir, model, info, cfg, t, seed, x, ids, vocab, device, extra=None):
+    # Method output of theta for every patient and beta per topic; run.json is written last and marks a finished run
+    os.makedirs(out_dir, exist_ok=True)
+    torch.save(model.state_dict(), f'{out_dir}/model.pt')
+    write_parquet(theta_frame(model, x, ids, t, device), f'{out_dir}/theta.parquet')
     topics = pd.DataFrame(model.beta.cpu().numpy().T, columns=[f'beta_{i}' for i in range(t)])
     topics.insert(0, 'token', vocab)
     write_parquet(topics, f'{out_dir}/topics.parquet')
@@ -197,6 +201,20 @@ def run_task(entry, bundle_dir, runs_dir, device):
     save_run(out_dir, model, info, cfg, entry['t'], entry['seed'], x, ids, vocab, device,
              extra={'name': entry['name'], 'data': entry['data'], 'train_split': split, 'device': device})
     print(f"{entry['name']}: {info['steps']} steps, {len(info['history'])} epochs, {info['history'][-1]['seconds']} s")
+
+
+def apply_run(run_dir, data_dir, out_path, device):
+    # Theta from a finished run's weights for another build with the same vocabulary (spec 0.13)
+    with open(f'{run_dir}/run.json') as f:
+        info = json.load(f)
+    x, ids, vocab = load(data_dir)
+    run_vocab = duckdb.sql(f"SELECT token FROM '{run_dir}/topics.parquet'").df().token.tolist()
+    if run_vocab != vocab:
+        raise ValueError('the build does not use the vocabulary of the run')
+    model = build(info['config'], vocab, info['t'])
+    model.load_state_dict(torch.load(f'{run_dir}/model.pt', map_location='cpu'))
+    model = model.to(device).eval()
+    write_parquet(theta_frame(model, x, ids, info['t'], device), out_path)
 
 
 def grid(x, vocab, base, device, knowledge=None):
@@ -232,7 +250,14 @@ def main(argv=None):
                         help='manifest entry to run (default: SLURM_ARRAY_TASK_ID)')
     parser.add_argument('--bundle_dir', type=str, help='directory of input builds (with --manifest)')
     parser.add_argument('--runs_dir', type=str, help='directory for run outputs (with --manifest)')
+    parser.add_argument('--apply_run', type=str, help='finished run directory: write theta for --data_dir to --theta_out')
+    parser.add_argument('--theta_out', type=str, help='theta parquet path (with --apply_run)')
     args = parser.parse_args(argv)
+    if args.apply_run:
+        if not args.theta_out:
+            parser.error('--apply_run needs --theta_out')
+        apply_run(args.apply_run, args.data_dir, args.theta_out, args.device)
+        return
     if args.manifest:
         if args.task_id is None or not args.bundle_dir or not args.runs_dir:
             parser.error('--manifest needs --task_id (or SLURM_ARRAY_TASK_ID), --bundle_dir and --runs_dir')

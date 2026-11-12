@@ -87,10 +87,10 @@ def test_extract_tokens(nlp):
 
 
 def test_sections_use_admission_time_only(tmp_path):
-    coh = pd.DataFrame({'subject_id': [1], 'admittime': pd.to_datetime(['2150-03-01 08:00'])})
-    dis = pd.DataFrame({'subject_id': [1, 1, 1, 1], 'section': ['hpi', 'pmh', 'hospital_course', 'physical_exam'],
+    coh = pd.DataFrame({'subject_id': [1], 'hadm_id': [11], 'admittime': pd.to_datetime(['2150-03-01 08:00'])})
+    dis = pd.DataFrame({'subject_id': [1, 1, 1, 1], 'hadm_id': 11, 'section': ['hpi', 'pmh', 'hospital_course', 'physical_exam'],
                         'text': ['a', 'b', 'c', 'd']})
-    rad = pd.DataFrame({'subject_id': [1, 1, 1], 'section': ['impression', 'impression', 'findings'],
+    rad = pd.DataFrame({'subject_id': [1, 1, 1], 'hadm_id': 11, 'section': ['impression', 'impression', 'findings'],
                         'text': ['e', 'f', 'g'],
                         'charttime': pd.to_datetime(['2150-03-01 20:00', '2150-03-03 08:00', '2150-03-01 20:00'])})
     for name, df in [('cohort', coh), ('discharge_sections', dis), ('radiology_sections', rad)]:
@@ -98,6 +98,22 @@ def test_sections_use_admission_time_only(tmp_path):
         duckdb.sql(f"COPY df TO '{tmp_path}/{name}.parquet' (FORMAT parquet)")
         duckdb.unregister('df')
     assert sorted(nc.sections(str(tmp_path)).text) == ['a', 'b', 'e']
+
+
+def test_extract_incremental_by_admission(nlp, tmp_path):
+    # Admission (1, 11) was processed earlier; patient 1 now has another admission, and patient 3 has no sections
+    def write(df, name):
+        duckdb.register('df', df)
+        duckdb.sql(f"COPY df TO '{tmp_path}/{name}.parquet' (FORMAT parquet)")
+        duckdb.unregister('df')
+    write(pd.DataFrame({'subject_id': [1], 'hadm_id': [11]}), 'note_subjects')
+    write(pd.DataFrame({'subject_id': [1], 'hadm_id': [11], 'token': ['note:C9000001']}), 'note_concepts')
+    write(pd.DataFrame({'subject_id': [1, 2, 3], 'hadm_id': [12, 21, 31]}), 'cohort')
+    rows = pd.DataFrame({'subject_id': [1, 1, 2], 'hadm_id': [11, 12, 21],
+                         'text': ['Not processed again: delirium.', 'Delirium.', 'No delirium.']})
+    tokens, done = nc.extract_incremental(nlp, rows, str(tmp_path))
+    assert tokens.values.tolist() == [[1, 11, 'note:C9000001'], [1, 12, 'note:C9000001']]
+    assert done.values.tolist() == [[1, 11], [1, 12], [2, 21], [3, 31]]
 
 
 @pytest.mark.parametrize('text, expected', [
