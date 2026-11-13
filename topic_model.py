@@ -222,6 +222,69 @@ class TopicModel(nn.Module):
             return F.softmax(self.topic_logits, dim=1)
 
 
+class MixturePriorModel(nn.Module):
+    """
+    VaDE (Jiang et al., 2017): z in R^d with prior sum_k pi_k N(m_k, diag s_k^2), K = T, and p(w | z) = softmax(Wz + c).
+    Theta is the responsibilities q(k | S); beta_k is the decoder output at m_k.
+    """
+    def __init__(self, encoder, n_tokens, n_topics, dim=128, latent_dim=16):
+        super().__init__()
+        self.encoder, self.t = encoder, n_topics
+        self.mu = nn.Linear(dim, latent_dim)
+        self.logvar = nn.Linear(dim, latent_dim)
+        self.out = nn.Linear(latent_dim, n_tokens)
+        self.pi_logits = nn.Parameter(torch.zeros(n_topics))
+        self.means = nn.Parameter(torch.randn(n_topics, latent_dim))
+        self.log_vars = nn.Parameter(torch.zeros(n_topics, latent_dim))
+
+    def posterior(self, tokens, mask):
+        h = self.encoder(tokens, mask)
+        return self.mu(h), self.logvar(h)
+
+    def token_log_probs(self, z):
+        return F.log_softmax(self.out(z), dim=1)
+
+    def log_joint(self, z):
+        # B x K: log pi_k + log N(z; m_k, s_k^2)
+        d = (z.unsqueeze(1) - self.means) ** 2 / self.log_vars.exp() + self.log_vars + np.log(2 * np.pi)
+        return F.log_softmax(self.pi_logits, 0) - 0.5 * d.sum(-1)
+
+    def forward(self, tokens, mask):
+        mu, logvar = self.posterior(tokens, mask)
+        z = mu + torch.randn_like(mu) * (0.5 * logvar).exp() if self.training else mu
+        logp = self.token_log_probs(z).gather(1, (tokens - 1).clamp(min=0))
+        recon = -(logp * mask).sum(1)
+        gamma = F.softmax(self.log_joint(z), dim=1)
+        var = logvar.exp().unsqueeze(1)
+        cross = 0.5 * (gamma * ((var + (mu.unsqueeze(1) - self.means) ** 2) / self.log_vars.exp() + self.log_vars
+                                + np.log(2 * np.pi)).sum(-1)).sum(1)
+        entropy_z = 0.5 * (logvar + 1 + np.log(2 * np.pi)).sum(1)
+        kl_k = (gamma * (gamma.clamp(min=1e-10).log() - F.log_softmax(self.pi_logits, 0))).sum(1)
+        return recon, cross - entropy_z + kl_k
+
+    def pretrain_loss(self, tokens, mask):
+        # Autoencoder on the posterior mean, before the prior is initialised (VaDE pretraining)
+        logp = self.token_log_probs(self.posterior(tokens, mask)[0]).gather(1, (tokens - 1).clamp(min=0))
+        return -(logp * mask).sum(1)
+
+    @torch.no_grad()
+    def init_prior(self, mu, seed=0):
+        from sklearn.mixture import GaussianMixture
+        gmm = GaussianMixture(self.t, covariance_type='diag', n_init=10, random_state=seed).fit(mu)
+        self.pi_logits.copy_(torch.as_tensor(np.log(gmm.weights_), dtype=torch.float32))
+        self.means.copy_(torch.as_tensor(gmm.means_, dtype=torch.float32))
+        self.log_vars.copy_(torch.as_tensor(np.log(gmm.covariances_), dtype=torch.float32))
+
+    @torch.no_grad()
+    def theta(self, tokens, mask):
+        return F.softmax(self.log_joint(self.posterior(tokens, mask)[0]), dim=1)
+
+    @property
+    def beta(self):
+        with torch.no_grad():
+            return F.softmax(self.out(self.means), dim=1)
+
+
 def completion_split(mask, frac=0.2, seed=0):
     # Fixed hidden subset per patient: round(frac * n) tokens, at least one hidden and one observed when n >= 2
     g = torch.Generator().manual_seed(seed)

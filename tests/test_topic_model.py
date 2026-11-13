@@ -463,3 +463,23 @@ def test_completion_split_keeps_an_observed_token():
     mask[2, :] = True
     hidden = completion_split(mask, 0.9)
     assert hidden.sum(1).tolist() == [1, 2, 3], 'at most n - 1 hidden even when frac * n rounds to n'
+
+
+def test_mixture_prior_kl_matches_monte_carlo():
+    # At inference q(k | S) is p(k | mu); the Gaussian terms are checked against sampling from q(z | S)
+    from topic_model import MixturePriorModel
+    torch.manual_seed(0)
+    m = MixturePriorModel(encoder('gat'), len(VOCAB), 3, dim=D, latent_dim=4).eval()
+    with torch.no_grad():
+        m.pi_logits.copy_(torch.tensor([0.2, -0.3, 0.1]))
+        m.log_vars.copy_(torch.randn(3, 4) * 0.3)
+    mu, logvar = torch.randn(1, 4), torch.randn(1, 4) * 0.3
+    m.posterior = lambda tokens, mask: (mu, logvar)
+    _, kl = m(torch.ones(1, 1, dtype=torch.long), torch.ones(1, 1, dtype=torch.bool))
+    q = torch.distributions.Normal(mu, (0.5 * logvar).exp())
+    z = q.sample((400000,)).squeeze(1)
+    gamma = torch.softmax(m.log_joint(mu), 1)
+    log_pz = torch.distributions.Normal(m.means, (0.5 * m.log_vars).exp()).log_prob(z.unsqueeze(1)).sum(-1)
+    log_pi = torch.log_softmax(m.pi_logits, 0)
+    mc = q.log_prob(z).sum(1).mean() - (gamma * log_pz.mean(0)).sum() + (gamma * (gamma.log() - log_pi)).sum()
+    assert abs(float(kl) - float(mc)) < 0.02

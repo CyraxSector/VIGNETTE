@@ -16,9 +16,11 @@ from topic_harness import T_RANGE  # noqa: E402
 from train_topics import DEFAULTS, GRID, GRID_T, admissibility, grid_combos  # noqa: E402
 
 GRID_ENCODERS = ['ff', 'gat', 'gat_residual']
-# Configuration: encoder and input build; A2 (knowledge edges) and A5 (mixture-of-Gaussians prior) come later
+# Configuration: encoder and input build; A2 (knowledge edges) comes later
 CONFIGS = {'P': ('gat', 'notes'), 'A1': ('ff', 'notes'), 'A3': ('gat', 'structured'),
-           'A4': ('gat', 'notes_only'), 'A6': ('gat_residual', 'notes')}
+           'A4': ('gat', 'notes_only'), 'A6': ('gat_residual', 'notes'), 'A5': ('gat', 'notes')}
+# A5: VaDE prior, with Adam beta1 = 0.9 as in VaDE (beta1 = 0.99 is from the ProdLDA reference code)
+OVERRIDES = {'A5': {'prior': 'mixture_of_gaussians', 'adam_beta1': 0.9}}
 SEEDS = range(6)
 REDERIVE_SPLITS = ['test', 'temporal_test']
 # Spec 0.13 A1: the primary configuration refitted on comparison patients (status rule; first rule as sensitivity)
@@ -64,10 +66,12 @@ def summarise_grid(runs_dir, decoder=DEFAULTS['decoder']):
     return out
 
 
-def main_entries(grid, base):
+def main_entries(grid, base, only=None):
     entries = []
     for name, (encoder, data) in CONFIGS.items():
-        cfg = {**base, 'encoder': encoder, **grid[encoder]['selected']}
+        if only and name not in only:
+            continue
+        cfg = {**base, 'encoder': encoder, **grid[encoder]['selected'], **OVERRIDES.get(name, {})}
         entries += [{'name': f'{name}/T{t}/seed{s}', 'data': data, 't': t, 'seed': s, 'config': cfg}
                     for t in T_RANGE for s in SEEDS]
     return entries
@@ -111,6 +115,7 @@ def main(argv=None):
     parser.add_argument('--out', type=str, required=True, help='manifest JSON path')
     parser.add_argument('--runs_dir', type=str, help='local copy of the cluster runs (main, rederive)')
     parser.add_argument('--chosen', type=str, help='rederive: T chosen by the harness, e.g. P=6,A1=4')
+    parser.add_argument('--only', type=str, nargs='*', choices=list(CONFIGS), help='main: these configurations only')
     parser.add_argument('--base_config', type=str, help='JSON overriding train_topics DEFAULTS (tests only)')
     args = parser.parse_args(argv)
     base = {}
@@ -132,7 +137,7 @@ def main(argv=None):
             # Design note 3.2 (as amended 2026-11-06): no admissible primary grid point means the decoder has failed
             print('STOP: no primary grid point is admissible (spec 0.3). No manifest written.')
             return 2
-        entries = main_entries(grid, base)
+        entries = main_entries(grid, base, args.only)
     elif args.phase == 'comparison':
         if not args.runs_dir:
             parser.error('comparison needs --runs_dir')

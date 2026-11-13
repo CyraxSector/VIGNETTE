@@ -245,3 +245,32 @@ def test_config_reaches_the_model():
         assert m.decoder == 'prodlda' and m.theta_dropout.p == td
     assert DEFAULTS['decoder'] == 'prodlda' and DEFAULTS['adam_beta1'] == 0.99
     assert build({**SMALL, 'decoder': 'mixture'}, VOCAB, T).decoder == 'mixture'
+
+
+def planted_clusters(n, seed=0, draws=15):
+    # Hard clusters, as the mixture-of-Gaussians prior assumes: each patient draws its tokens from one cluster
+    rng = np.random.default_rng(seed)
+    beta = np.full((T, V), 0.002)
+    for k in range(T):
+        beta[k, 10 * k:10 * (k + 1)] = 1.0
+    beta /= beta.sum(1, keepdims=True)
+    k = rng.integers(0, T, n)
+    x = np.zeros((n, V), np.float32)
+    for i in range(n):
+        x[i, rng.choice(V, draws, p=beta[k[i]])] = 1
+    return csr_matrix(x), beta, k
+
+
+@pytest.mark.parametrize('seed', [0, 1, 2])
+def test_mixture_prior_recovers_planted_clusters(seed):
+    # With VaDE pretraining and Adam beta1 = 0.9; beta1 = 0.99 (ProdLDA) left empty components in two of three seeds
+    from sklearn.metrics import adjusted_rand_score
+    x_train, beta, _ = planted_clusters(1500, seed=0)
+    x_val, _, k_val = planted_clusters(300, seed=1)
+    model, _ = fit(x_train, VOCAB, T, {**SMALL, 'prior': 'mixture_of_gaussians', 'adam_beta1': 0.9}, seed=seed,
+                   x_val=x_val)
+    _, cos = match(beta, model.beta.numpy())
+    theta = infer(model, x_val, 'cpu')
+    assert cos.min() >= 0.9, f'matched cosine {np.round(cos, 3)}'
+    assert adjusted_rand_score(k_val, theta.argmax(1)) >= 0.9
+    assert np.allclose(theta.sum(1), 1, atol=1e-5) and np.allclose(model.beta.numpy().sum(1), 1, atol=1e-5)

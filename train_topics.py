@@ -16,12 +16,14 @@ import numpy as np
 import pandas as pd
 import torch
 
-from topic_model import Encoder, TopicModel, completion_score, completion_split, pad, token_types
+from topic_model import (Encoder, MixturePriorModel, TopicModel, completion_score, completion_split, pad,
+                         token_types)
 
 SPLITS = ['train', 'validation', 'test', 'temporal_test']
 DEFAULTS = {'encoder': 'gat', 'decoder': 'prodlda', 'dim': 128, 'heads': 4, 'layers': 2, 'dropout': 0.1,
             'mask_rate': 0.1, 'lr': 2e-3, 'batch_size': 256, 'max_epochs': 400, 'patience': 10, 'warmup': 20,
-            'clip': 5.0, 'completion_frac': 0.2, 'completion_seed': 0, 'adam_beta1': 0.99, 'theta_dropout': 0.2}
+            'clip': 5.0, 'completion_frac': 0.2, 'completion_seed': 0, 'adam_beta1': 0.99, 'theta_dropout': 0.2,
+            'prior': 'logistic_normal', 'latent_dim': 16, 'pretrain_epochs': 20}
 GRID = {'lr': [1e-3, 2e-3], 'dropout': [0.1, 0.3], 'mask_rate': [0.1, 0.25], 'theta_dropout': [0.0, 0.2]}
 GRID_T = 8
 
@@ -42,6 +44,9 @@ def default_device():
 def build(cfg, vocab, t, knowledge=None):
     enc = Encoder(token_types(vocab), cfg['encoder'], cfg['dim'], cfg['heads'], cfg['layers'], cfg['dropout'],
                   mask_rate=cfg['mask_rate'], knowledge=knowledge)
+    # Runs written before A5 have no prior key
+    if cfg.get('prior', 'logistic_normal') == 'mixture_of_gaussians':
+        return MixturePriorModel(enc, len(vocab), t, cfg['dim'], cfg['latent_dim'])
     return TopicModel(enc, len(vocab), t, cfg['dim'], cfg['decoder'], cfg['theta_dropout'])
 
 
@@ -64,6 +69,23 @@ def chunked_completion(model, tokens, mask, hidden):
     return total / n
 
 
+def pretrain(model, opt, tokens, mask, cfg, gen, seed, device):
+    # VaDE: autoencoder epochs, then the prior from a Gaussian mixture on the posterior means of train patients
+    model.train()
+    for _ in range(cfg['pretrain_epochs']):
+        for idx in torch.randperm(len(tokens), generator=gen).split(cfg['batch_size']):
+            loss = model.pretrain_loss(*trim(tokens, mask, idx.to(device))).mean()
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg['clip'])
+            opt.step()
+    model.eval()
+    with torch.no_grad():
+        mu = torch.cat([model.posterior(*trim(tokens, mask, idx))[0]
+                        for idx in torch.arange(len(tokens), device=device).split(CHUNK)])
+    model.init_prior(mu.cpu().numpy(), seed)
+
+
 def fit(x_train, vocab, t, cfg, seed=0, x_val=None, steps=None, device='cpu', knowledge=None):
     # With x_val: early stopping on the validation completion score, the best epoch chosen once the KL weight is 1.
     if (x_val is None) == (steps is None):
@@ -78,7 +100,10 @@ def fit(x_train, vocab, t, cfg, seed=0, x_val=None, steps=None, device='cpu', kn
         val_tokens, val_mask = (a.to(device) for a in pad(x_val))
         hidden = completion_split(val_mask, cfg['completion_frac'], cfg['completion_seed'])
     gen = torch.Generator().manual_seed(seed)
-    history, best, state, step, start = [], None, None, 0, time.time()
+    start = time.time()
+    if isinstance(model, MixturePriorModel):
+        pretrain(model, opt, tokens, mask, cfg, gen, seed, device)
+    history, best, state, step = [], None, None, 0
     # With fixed steps only the step count ends training: a small split has fewer batches per epoch
     for epoch in itertools.count(1) if steps is not None else range(1, cfg['max_epochs'] + 1):
         weight = min(1.0, epoch / cfg['warmup'])

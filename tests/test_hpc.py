@@ -139,9 +139,15 @@ def test_main_manifest_uses_the_grid_selection(bundle, monkeypatch):
         assert e['data'] == data and e['config']['encoder'] == encoder
         assert {k: e['config'][k] for k in GRID} == summary[encoder]['selected']
         assert e['config']['dim'] == TINY['dim']
-    p = {e['config']['lr'] for e in entries if e['name'].startswith(('P/', 'A3/', 'A4/'))}
-    assert len(p) == 1, 'A3 and A4 reuse the primary hyperparameters'
+    p = {e['config']['lr'] for e in entries if e['name'].startswith(('P/', 'A3/', 'A4/', 'A5/'))}
+    assert len(p) == 1, 'A3, A4 and A5 reuse the primary hyperparameters'
     assert sorted({e['seed'] for e in entries}) == list(range(6))
+    a5 = [e for e in entries if e['name'].startswith('A5/')]
+    assert all(e['config']['prior'] == 'mixture_of_gaussians' and e['config']['adam_beta1'] == 0.9 for e in a5)
+    assert all(e['config'].get('prior', 'logistic_normal') == 'logistic_normal' for e in entries if e not in a5)
+    only = tmp / 'a5.json'
+    make_manifest.main(['main', '--out', str(only), '--runs_dir', str(runs), '--base_config', str(cfg), '--only', 'A5'])
+    assert json.load(open(only)) == a5
 
 
 def test_main_manifest_stops_without_an_admissible_primary(bundle, monkeypatch):
