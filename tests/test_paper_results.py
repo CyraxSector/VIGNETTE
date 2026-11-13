@@ -170,3 +170,18 @@ def test_labels():
     assert pretty('note:C1', 'Fall (note)', {}) == 'Fall'
     assert pretty('rx:x', 'x' * 50, {}) == 'x' * 35 + '…'
     assert pretty('rx:x', 'x' * 50, {'rx:x': 'short'}) == 'short'
+
+
+def test_specificity_table_marks_reference_and_modified():
+    s = {'A1_recurrence': {'topic_cosine_mean': [0.9, 0.6], 'adrd_seed_stability': [0.95, 0.8],
+                           'recurs_in_controls': [True, False]},
+         'A2_enrichment': {'pairs': 100, 'ratio': [[0.7, 0.6, 0.75], [1.1, 1.0, 1.2]], 'flag': ['depleted', 'none']},
+         'A3_effect_modification': {'reference_topic': 0,
+                                    'death_1y': {'lr_statistic': 5.0, 'df': 1, 'p': 0.0004, 'by_topic': {
+                                        '1': {'interaction': [0.8, 0.7, 0.9], 'modified': True}}},
+                                    'readmit_30d': {'error': 'X'}},
+         'framing': ['shared presentation phenotype', 'dementia-specific']}
+    rows = [r[:-3].split(' & ') for r in body(paper_results.specificity_table(s, ['A', 'B'], [1, 0], 'c', 'l'))[1:]]
+    assert rows[0] == ['B', '0.60 (0.80)', 'no', '1.10 (1.00--1.20)', '0.80 (0.70--0.90)$^{*}$', '--',
+                       'dementia-specific']
+    assert rows[1][3:6] == ['0.70 (0.60--0.75) depleted', 'reference', 'reference']

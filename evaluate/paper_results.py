@@ -229,6 +229,91 @@ def topics_table(r, labels):
                  'in temporal-test survivors grouped by their dominant topic (-- fewer than 10 events or non-events).')
 
 
+def ci(v, d=2):
+    return f'{v[0]:.{d}f} ({v[1]:.{d}f}--{v[2]:.{d}f})'
+
+
+def p_value(p):
+    return 'p < 0.001' if p < 0.001 else f'p = {p:.3f}'
+
+
+def specificity_table(s, names, order, caption, label):
+    rec, enr, mod = s['A1_recurrence'], s['A2_enrichment'], s['A3_effect_modification']
+    rows = []
+    for t in order:
+        cells = [names[t], f"{rec['topic_cosine_mean'][t]:.2f} ({rec['adrd_seed_stability'][t]:.2f})",
+                 'yes' if rec['recurs_in_controls'][t] else 'no',
+                 ci(enr['ratio'][t]) + ('' if enr['flag'][t] == 'none' else f" {enr['flag'][t]}")]
+        for outcome in ['death_1y', 'readmit_30d']:
+            m = mod[outcome]
+            if t == mod['reference_topic']:
+                cells.append('reference')
+            elif 'by_topic' not in m:
+                cells.append('--')
+            else:
+                b = m['by_topic'][str(t)]
+                cells.append(ci(b['interaction']) + ('$^{*}$' if b['modified'] else ''))
+        cells.append(s['framing'][t])
+        rows.append(cells)
+    tests = '; '.join(f"{name}: LR {mod[o]['lr_statistic']:.1f}, {mod[o]['df']} df, {p_value(mod[o]['p'])}"
+                      for o, name in [('death_1y', '1-year death'), ('readmit_30d', 'readmission')] if 'p' in mod[o])
+    head = ['Topic', 'A1: cosine (ADRD stability)', 'Recurs', 'A2: $\\theta$ ratio (95\\% CI)',
+            'A3: HR ratio, 1-year death', 'A3: OR ratio, readmission', 'Framing']
+    return table(head, rows, 'lcccccl', caption, label,
+                 'A1: mean matched cosine of six refits on comparison patients, without dementia-defining tokens '
+                 '(ADRD seed stability in brackets); a topic recurs if the cosine is at least 0.7. A2: mean topic share, '
+                 f"ADRD over matched comparison patients ({enr['pairs']} held-out pairs, 1,000 pair bootstraps); enriched "
+                 'if the interval lies above 1.25, depleted if below 0.8. A3: interaction of topic share (per 10 '
+                 'percentage points, against the reference topic) with dementia; values below 1 mean a weaker '
+                 f'association in dementia. Global likelihood-ratio tests: {tests}. $^{{*}}$ modified: significant global '
+                 'test and an interval excluding 1. Framing: the rule fixed in the specification (0.13).')
+
+
+def t8_names(step4_dir, labels):
+    # Each T=8 topic named by its closest T=4 topic (beta cosine without dementia-defining tokens)
+    from specificity import beta
+    b4, b8 = (beta(os.path.join(step4_dir, 'runs', 'P', f'T{t}', 'seed0', 'topics.parquet')) for t in (4, 8))
+    b4, b8 = (b / np.linalg.norm(b, axis=1, keepdims=True) for b in (b4, b8))
+    cos = b8 @ b4.T
+    near = cos.argmax(1)
+    names = [f"{j + 1}: {tex(labels.get(str(near[j]), f'Topic {near[j]}'))} ({cos[j, near[j]]:.2f})" for j in range(8)]
+    return names, sorted(range(8), key=lambda j: (near[j], -cos[j, near[j]]))
+
+
+def persistence_table(b, names, order):
+    groups = [('adrd_held_out', 'ADRD, held-out (primary)'), ('adrd_development', 'ADRD, development'),
+              ('adrd_held_out_after_90_days', 'ADRD, held-out, later admission $>$ 90 days'),
+              ('comparison_held_out', 'Comparison, held-out'), ('comparison_all', 'Comparison, all')]
+    rows = []
+    for key, title in groups:
+        g = b[key]
+        rows.append([title, str(g['patients']), ci(g['kappa']), f"{100 * g['same_dominant_topic']:.0f}\\%"]
+                    + [f"{g['topic_r'][t]:.2f}" for t in order] + [g['level']])
+    head = ['Patients', 'n', '$\\kappa$ (95\\% CI)', 'Same dominant topic'] + [names[t] for t in order] + ['Level']
+    return table(head, rows, 'lccc' + 'c' * len(order) + 'l',
+                 'Persistence of topics from the index admission to the first later admission with a discharge note.',
+                 'tab:persistence',
+                 "$\\kappa$: Cohen's kappa of the dominant topic (1,000 bootstrap resamples). Topic columns: Pearson "
+                 'correlation of topic share between the two admissions (persistent if at least 0.4). Level: '
+                 'patient-level if $\\kappa \\geq 0.4$ and its lower limit $> 0.2$; admission-level if $\\kappa < 0.2$; '
+                 'partly persistent otherwise. Topics are described as patient-level only at the patient level '
+                 '(specification 0.13).')
+
+
+def characteristics_table(c, names, order):
+    titles = {'adrd_alzheimer': 'Alzheimer disease (ICD)', 'adrd_vascular': 'Vascular dementia (ICD)',
+              'adrd_frontotemporal': 'Frontotemporal dementia (ICD)', 'adrd_lewy_body': 'Lewy body dementia (ICD)',
+              'adrd_principal': 'Dementia as principal diagnosis', 'new_antipsychotic_after_24h':
+              'Antipsychotic started after 24 h', 'discharge_to_care_facility': 'Discharge to a care facility',
+              'length_of_stay_days': 'Length of stay (days)'}
+    rows = [[titles.get(k, tex(k)), '--' if v['n_with'] is None else str(v['n_with'])]
+            + [num(v['r'][t], 2) for t in order] for k, v in c.items()]
+    return table(['Characteristic', 'Patients with'] + [names[t] for t in order], rows, 'lc' + 'c' * len(order),
+                 'Dementia-related characteristics of held-out ADRD patients (descriptive).', 'tab:characteristics',
+                 'Pearson correlation of topic share with each characteristic; none is a model input. Discharge '
+                 'destination among hospital survivors.')
+
+
 def grid_table(grid):
     names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections'}
     rows = []
@@ -339,6 +424,27 @@ def main(argv=None):
         'tab_topics.tex': topics_table(p, labels.get('topics', {})),
         'tab_grid.tex': grid_table(grid),
     }
+    spec_path = os.path.join(args.step4_dir, 'specificity_T4.json')
+    if os.path.exists(spec_path):
+        topics = labels.get('topics', {})
+        order = topic_order(p)
+        names = [tex(topics.get(str(t), f'Topic {t}')) for t in range(len(order))]
+        with open(spec_path) as f:
+            s4 = json.load(f)
+        tables['tab_specificity.tex'] = specificity_table(
+            s4, names, order, 'Dementia specificity of the primary model (P, $T=4$; comparison matched on prior '
+            'admission status).', 'tab:specificity')
+        tables['tab_persistence.tex'] = persistence_table(s4['B_persistence'], names, order)
+        tables['tab_characteristics.tex'] = characteristics_table(s4['C_characteristics'], names, order)
+        for file, caption, label, t8 in [
+                ('specificity_T4_first.json', 'Sensitivity analysis: comparison patients indexed at their first '
+                 'eligible admission (P, $T=4$).', 'tab:specificity_first', False),
+                ('specificity_T8.json', 'Sensitivity analysis: P at $T=8$. Topics are named by their closest $T=4$ '
+                 'topic ($\\beta$ cosine).', 'tab:specificity_t8', True)]:
+            with open(os.path.join(args.step4_dir, file)) as f:
+                s = json.load(f)
+            n, o = t8_names(args.step4_dir, topics) if t8 else (names, order)
+            tables[f"tab_{file[:-5]}.tex"] = specificity_table(s, n, o, caption, label)
     for name, text in tables.items():
         with open(os.path.join(args.out_dir, name), 'w') as f:
             f.write(text)
