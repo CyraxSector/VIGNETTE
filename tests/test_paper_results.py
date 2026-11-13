@@ -185,3 +185,9 @@ def test_specificity_table_marks_reference_and_modified():
     assert rows[0] == ['B', '0.60 (0.80)', 'no', '1.10 (1.00--1.20)', '0.80 (0.70--0.90)$^{*}$', '--',
                        'dementia-specific']
     assert rows[1][3:6] == ['0.70 (0.60--0.75) depleted', 'reference', 'reference']
+
+
+def test_t_selection_row_without_admissible_t():
+    r = {'t': None, 't_selection': {str(t): {'admissible': False} for t in T_RANGE}}
+    rows = body(paper_results.t_selection_table({'A5': r}))
+    assert rows[1].split(' & ')[1:] == ['--'] * len(T_RANGE) + ['-- \\\\']

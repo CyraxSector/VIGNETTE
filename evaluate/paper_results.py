@@ -21,6 +21,8 @@ ROWS = {'P': ('P: GAT', 'notes + structured'), 'A1': ('A1: feed-forward', 'notes
         'A6': ('A6: GAT, skip connections', 'notes + structured'), 'A3': ('A3: GAT', 'structured'),
         'A4': ('A4: GAT', 'notes only'), 'LDA_notes': ('LDA', 'notes + structured'),
         'LDA_structured': ('LDA', 'structured')}
+# Configurations with no admissible T: reported in the T-selection table only
+NO_T = {'A5': ('A5: GAT, mixture-of-Gaussians prior', 'notes + structured')}
 SPLITS = [('test', 'Test'), ('temporal_test', 'Temporal test')]
 # Token prefix -> figure group; slots 1-3 of the reference categorical palette (light mode)
 GROUPS = {'phe': 'Diagnoses and care codes', 'hfrs': 'Diagnoses and care codes', 'goc': 'Diagnoses and care codes',
@@ -55,7 +57,7 @@ def table(head, rows, spec, caption, label, note=None):
 
 
 def row_name(key):
-    name, data = ROWS[key]
+    name, data = {**ROWS, **NO_T}[key]
     return f'{tex(name)} ({tex(data)})'
 
 
@@ -64,6 +66,9 @@ def t_selection_table(reports):
     for key, r in reports.items():
         sel = {t: r['t_selection'][str(t)] for t in T_RANGE}
         stab = {t: s['mean_stability'] for t, s in sel.items() if s.get('admissible')}
+        if not stab:
+            rows.append([row_name(key)] + ['--'] * (len(T_RANGE) + 1))
+            continue
         best = max(stab, key=stab.get)
         cells = []
         for t in T_RANGE:
@@ -407,10 +412,16 @@ def main(argv=None):
     if args.labels:
         with open(args.labels) as f:
             labels = json.load(f)
+    no_t = {}
+    for key in NO_T:
+        path = os.path.join(args.step4_dir, 'reports', f'{key}.json')
+        if os.path.exists(path):
+            with open(path) as f:
+                no_t[key] = json.load(f)
     os.makedirs(args.out_dir, exist_ok=True)
     p, keys = reports['P'], list(ROWS)
     tables = {
-        'tab_tselect.tex': t_selection_table(reports),
+        'tab_tselect.tex': t_selection_table({**reports, **no_t}),
         'tab_robustness.tex': robustness_table(reports),
         'tab_death.tex': outcomes_table(comp, keys, 'death_1y', '1-year mortality.', 'tab:death'),
         'tab_readmission.tex': outcomes_table(comp, keys, 'readmit_30d', '30-day readmission (hospital survivors).',
