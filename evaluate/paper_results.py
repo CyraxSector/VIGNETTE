@@ -18,6 +18,7 @@ from compare_methods import ICD  # noqa: E402
 T_RANGE = [4, 6, 8, 10, 12, 15, 20]
 # Report key -> (row label, input)
 ROWS = {'P': ('P: GAT', 'notes + structured'), 'A1': ('A1: feed-forward', 'notes + structured'),
+        'A2': ('A2: GAT, knowledge edges', 'notes + structured'),
         'A6': ('A6: GAT, skip connections', 'notes + structured'), 'A3': ('A3: GAT', 'structured'),
         'A4': ('A4: GAT', 'notes only'), 'LDA_notes': ('LDA', 'notes + structured'),
         'LDA_structured': ('LDA', 'structured')}
@@ -320,7 +321,8 @@ def characteristics_table(c, names, order):
 
 
 def grid_table(grid):
-    names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections'}
+    names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections',
+             'gat_knowledge': 'E3: GAT, knowledge edges'}
     rows = []
     for e, g in grid.items():
         sel = g['selected']

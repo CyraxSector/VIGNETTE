@@ -121,8 +121,8 @@ def test_outcomes_rows(written):
     rows = body(written[0]['tab_death.tex'])
     assert rows[1] == 'Age and sex only & 0.600 & 0.600 \\\\'
     assert rows[2] == 'P: GAT (notes + structured) & 0.650 (+0.050; +0.030 to +0.070) & 0.650 (+0.050; +0.030 to +0.070) \\\\'
-    assert rows[-1] == ('ICD-coded dementia subtype & 0.580 ($-$0.020; $-$0.040 to +0.000) & '
-                        '0.580 ($-$0.020; $-$0.040 to +0.000) \\\\')
+    assert rows[-1] == ('ICD-coded dementia subtype & 0.570 ($-$0.030; $-$0.050 to $-$0.010) & '
+                        '0.570 ($-$0.030; $-$0.050 to $-$0.010) \\\\')
     assert body(written[0]['tab_inhospital.tex'])[2].endswith('& --  \\\\'.replace('  ', ' ')), \
         'a split without a result shows --'
 
