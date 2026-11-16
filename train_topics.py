@@ -176,6 +176,11 @@ def load(data_dir):
     return x, ids, vocab
 
 
+def load_knowledge(cfg, data_dir):
+    # The knowledge-edge GAT takes its edges from the build (cohort/knowledge_edges.py)
+    return np.load(f'{data_dir}/knowledge.npy') if cfg['encoder'] == 'gat_knowledge' else None
+
+
 def write_parquet(df, path):
     duckdb.register('out_df', df)
     duckdb.sql(f"COPY out_df TO '{path}' (FORMAT parquet)")
@@ -217,12 +222,16 @@ def run_task(entry, bundle_dir, runs_dir, device):
     unknown = set(cfg) - set(DEFAULTS)
     if unknown:
         raise ValueError(f'unknown config keys: {sorted(unknown)}')
-    x, ids, vocab = load(os.path.join(bundle_dir, entry['data']))
+    data_dir = os.path.join(bundle_dir, entry['data'])
+    x, ids, vocab = load(data_dir)
+    knowledge = load_knowledge(cfg, data_dir)
     split, steps = entry.get('train_split', 'train'), entry.get('steps')
     if steps is None:
-        model, info = fit(x[split], vocab, entry['t'], cfg, seed=entry['seed'], x_val=x['validation'], device=device)
+        model, info = fit(x[split], vocab, entry['t'], cfg, seed=entry['seed'], x_val=x['validation'], device=device,
+                          knowledge=knowledge)
     else:
-        model, info = fit(x[split], vocab, entry['t'], cfg, seed=entry['seed'], steps=steps, device=device)
+        model, info = fit(x[split], vocab, entry['t'], cfg, seed=entry['seed'], steps=steps, device=device,
+                          knowledge=knowledge)
     save_run(out_dir, model, info, cfg, entry['t'], entry['seed'], x, ids, vocab, device,
              extra={'name': entry['name'], 'data': entry['data'], 'train_split': split, 'device': device})
     print(f"{entry['name']}: {info['steps']} steps, {len(info['history'])} epochs, {info['history'][-1]['seconds']} s")
@@ -236,7 +245,7 @@ def apply_run(run_dir, data_dir, out_path, device):
     run_vocab = duckdb.sql(f"SELECT token FROM '{run_dir}/topics.parquet'").df().token.tolist()
     if run_vocab != vocab:
         raise ValueError('the build does not use the vocabulary of the run')
-    model = build(info['config'], vocab, info['t'])
+    model = build(info['config'], vocab, info['t'], load_knowledge(info['config'], data_dir))
     model.load_state_dict(torch.load(f'{run_dir}/model.pt', map_location='cpu'))
     model = model.to(device).eval()
     write_parquet(theta_frame(model, x, ids, info['t'], device), out_path)

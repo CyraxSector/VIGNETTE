@@ -38,6 +38,8 @@ def write_build(path, vocab, seed=0):
             pickle.dump(list(range(n)), f)
     with open(f'{path}/vocab.json', 'w') as f:
         json.dump(vocab, f)
+    if any(t.startswith('note:') for t in vocab):
+        np.save(f'{path}/knowledge.npy', rng.random((len(vocab), len(vocab))) < 0.3)
 
 
 @pytest.fixture
@@ -55,6 +57,7 @@ def test_bundle_has_matrices_and_vocabularies_only(bundle):
     files = {os.path.relpath(os.path.join(r, f), out) for r, _, fs in os.walk(out) for f in fs}
     expected = {'SHA256SUMS', 'bundle.json'} | {f'{b}/{s}_csr.pkl' for b in ['notes', 'structured', 'notes_only']
                                                 for s in SIZES} | {f'{b}/vocab.json' for b in ['notes', 'structured', 'notes_only']}
+    expected |= {'notes/knowledge.npy'}
     assert files == expected, 'no subject ids or other files are exported'
     for s in SIZES:
         with open(tmp / 'src_notes' / f'{s}_csr.pkl', 'rb') as f:
@@ -81,7 +84,7 @@ def test_notes_only_build(bundle):
 def test_checksums(bundle):
     _, out = bundle
     lines = open(out / 'SHA256SUMS').read().splitlines()
-    assert len(lines) == 3 * (len(SIZES) + 1) + 1, 'three builds of 4 matrices + vocabulary, and bundle.json'
+    assert len(lines) == 3 * (len(SIZES) + 1) + 2, 'three builds of 4 matrices + vocabulary, knowledge edges, bundle.json'
     for line in lines:
         digest, path = line.split('  ')
         assert export_bundle.sha256(out / path) == digest
@@ -99,7 +102,7 @@ def test_grid_manifest(tmp_path):
     assert make_manifest.main(['grid', '--out', str(manifest)]) == 0
     entries = json.load(open(manifest))
     n = int(np.prod([len(v) for v in GRID.values()]))
-    assert len(entries) == len(make_manifest.GRID_ENCODERS) * n == 48
+    assert len(entries) == len(make_manifest.GRID_ENCODERS) * n == 64
     assert {e['t'] for e in entries} == {8} and {e['seed'] for e in entries} == {0}
     assert {e['data'] for e in entries} == {'notes'}
     for enc in make_manifest.GRID_ENCODERS:
@@ -107,13 +110,15 @@ def test_grid_manifest(tmp_path):
         assert len(combos) == n
     assert all(e['name'].startswith(f"grid/prodlda/{e['config']['encoder']}/") for e in entries)
     assert len({e['name'] for e in entries}) == len(entries)
+    make_manifest.main(['grid', '--out', str(manifest), '--encoders', 'gat_knowledge'])
+    assert json.load(open(manifest)) == [e for e in entries if e['config']['encoder'] == 'gat_knowledge']
 
 
-def run_grid(tmp_path, out):
+def run_grid(tmp_path, out, encoders=make_manifest.GRID_ENCODERS):
     cfg = tmp_path / 'base.json'
     cfg.write_text(json.dumps(TINY))
     manifest = tmp_path / 'grid.json'
-    make_manifest.main(['grid', '--out', str(manifest), '--base_config', str(cfg)])
+    make_manifest.main(['grid', '--out', str(manifest), '--base_config', str(cfg), '--encoders', *encoders])
     runs = tmp_path / 'runs'
     for e in json.load(open(manifest)):
         run_task(e, str(out), str(runs), 'cpu')
@@ -155,14 +160,34 @@ def test_main_manifest_stops_without_an_admissible_primary(bundle, monkeypatch):
     _, runs = run_grid(tmp, out)
     real = make_manifest.summarise_grid
 
-    def inadmissible(runs_dir, decoder):
-        g = real(runs_dir, decoder)
+    def inadmissible(runs_dir, decoder, encoders):
+        g = real(runs_dir, decoder, encoders)
         g['gat']['none_admissible'] = True
         return g
     monkeypatch.setattr(make_manifest, 'summarise_grid', inadmissible)
     manifest = tmp / 'main.json'
     assert make_manifest.main(['main', '--out', str(manifest), '--runs_dir', str(runs)]) == 2
     assert not manifest.exists()
+
+
+def test_main_manifest_without_the_knowledge_grid(bundle, monkeypatch):
+    tmp, out = bundle
+    cfg, runs = run_grid(tmp, out, ['ff', 'gat', 'gat_residual'])
+    real = make_manifest.admissibility
+    monkeypatch.setattr(make_manifest, 'admissibility', lambda b, th: {**real(b, th), 'admissible': True})
+    args = ['main', '--out', str(tmp / 'main.json'), '--runs_dir', str(runs), '--base_config', str(cfg)]
+    assert make_manifest.main(args + ['--only', 'P', 'A1']) == 0
+    summary = runs / 'grid' / 'prodlda' / 'grid_summary.json'
+    assert set(json.load(open(summary))) == {'gat', 'ff'}
+    with pytest.raises(FileNotFoundError):
+        make_manifest.main(args + ['--only', 'A2'])
+    for e in json.load(open(tmp / 'grid.json')):
+        run_task({**e, 'name': e['name'].replace('/gat/', '/gat_knowledge/'),
+                  'config': {**e['config'], 'encoder': 'gat_knowledge'}}, str(out), str(runs), 'cpu')
+    assert make_manifest.main(args + ['--only', 'A2']) == 0
+    assert set(json.load(open(summary))) == {'gat', 'ff', 'gat_knowledge'}, 'earlier selections are kept'
+    entries = json.load(open(tmp / 'main.json'))
+    assert {e['config']['encoder'] for e in entries} == {'gat_knowledge'}
 
 
 def test_rederive_manifest(tmp_path):

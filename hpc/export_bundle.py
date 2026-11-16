@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import pickle
+import shutil
 import sys
 import traceback
 
@@ -44,6 +45,9 @@ def export(builds, out_dir):
     for name, path in builds.items():
         x, vocab = read_build(path)
         write_build(f'{out_dir}/{name}', x, vocab)
+        if os.path.exists(f'{path}/knowledge.npy'):
+            # Vocabulary-level edges for the knowledge-edge GAT (A2); no patient data
+            shutil.copyfile(f'{path}/knowledge.npy', f'{out_dir}/{name}/knowledge.npy')
         summary[name] = {'vocab': len(vocab), **{s: list(x[s].shape) for s in x}}
         if name == 'notes':
             # Modality ablation A4: the note-concept columns of the notes build, same patients and rows
