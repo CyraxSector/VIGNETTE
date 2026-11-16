@@ -106,7 +106,7 @@ def test_padding_rows_have_finite_gradients():
 
 def encoder(kind, seed=0, knowledge=None, **kw):
     torch.manual_seed(seed)
-    if kind == 'gat_knowledge' and knowledge is None:
+    if kind in ('gat_knowledge', 'gat_knowledge_residual') and knowledge is None:
         knowledge = np.ones((len(VOCAB), len(VOCAB)), bool)
     return Encoder(token_types(VOCAB), kind, dim=D, heads=2, layers=2, dropout=0.0, knowledge=knowledge, **kw).eval()
 
@@ -209,6 +209,27 @@ def test_complete_knowledge_equals_gat():
         torch.testing.assert_close(know(tokens, mask), gat(tokens, mask))
 
 
+def test_complete_knowledge_residual_equals_gat_residual():
+    res, know = encoder('gat_residual'), encoder('gat_knowledge_residual')
+    know.load_state_dict({**res.state_dict(), 'knowledge': know.knowledge})
+    tokens, mask = pad(random_patients())
+    with torch.no_grad():
+        torch.testing.assert_close(know(tokens, mask), res(tokens, mask))
+
+
+def test_knowledge_residual_layers_add_input():
+    k = np.random.default_rng(0).random((len(VOCAB), len(VOCAB))) < 0.3
+    plain, res = encoder('gat_knowledge', knowledge=k | k.T), encoder('gat_knowledge_residual', knowledge=k | k.T)
+    res.load_state_dict(plain.state_dict())
+    tokens, mask = pad(random_patients())
+    adj = res.graph(tokens, mask)
+    assert torch.equal(adj, plain.graph(tokens, mask)), 'same knowledge graph'
+    h = torch.randn(*adj.shape[:2], D)
+    with torch.no_grad():
+        for lr, lp in zip(res.layers, plain.layers):
+            torch.testing.assert_close(lr(h, adj), h + lp(h, adj))
+
+
 def test_knowledge_edges_change_the_output():
     gat, know = encoder('gat'), encoder('gat_knowledge', knowledge=np.zeros((len(VOCAB), len(VOCAB)), bool))
     know.load_state_dict({**gat.state_dict(), 'knowledge': know.knowledge})
@@ -243,6 +264,8 @@ def test_encoder_arguments_checked():
         Encoder(token_types(VOCAB), 'transformer')
     with pytest.raises(ValueError):
         Encoder(token_types(VOCAB), 'gat_knowledge')
+    with pytest.raises(ValueError):
+        Encoder(token_types(VOCAB), 'gat_knowledge_residual')
     with pytest.raises(ValueError):
         Encoder(token_types(VOCAB), 'gat', knowledge=np.ones((len(VOCAB), len(VOCAB)), bool))
 

@@ -102,7 +102,7 @@ def test_grid_manifest(tmp_path):
     assert make_manifest.main(['grid', '--out', str(manifest)]) == 0
     entries = json.load(open(manifest))
     n = int(np.prod([len(v) for v in GRID.values()]))
-    assert len(entries) == len(make_manifest.GRID_ENCODERS) * n == 64
+    assert len(entries) == len(make_manifest.GRID_ENCODERS) * n == 80
     assert {e['t'] for e in entries} == {8} and {e['seed'] for e in entries} == {0}
     assert {e['data'] for e in entries} == {'notes'}
     for enc in make_manifest.GRID_ENCODERS:

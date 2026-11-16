@@ -61,7 +61,7 @@ def comparison():
             if outcome != 'death_1y':
                 boot[f'{outcome}/{split}'].update({'event_rate': 0.12, 'base_auprc': 0.15})
     pref = {f'P over {k}': {'preferred': k == 'LDA_notes'} for k in ROWS if k != 'P'}
-    pref.update({f'{k} over P': {'preferred': k == 'A3'} for k in ROWS if k != 'P'})
+    pref.update({f'{k} over P': {'preferred': k in ('A3', 'A2r')} for k in ROWS if k != 'P'})
     return {'primary': 'P', 'n_boot': 1000, 'bootstrap': boot, 'preference': pref}
 
 
@@ -121,8 +121,8 @@ def test_outcomes_rows(written):
     rows = body(written[0]['tab_death.tex'])
     assert rows[1] == 'Age and sex only & 0.600 & 0.600 \\\\'
     assert rows[2] == 'P: GAT (notes + structured) & 0.650 (+0.050; +0.030 to +0.070) & 0.650 (+0.050; +0.030 to +0.070) \\\\'
-    assert rows[-1] == ('ICD-coded dementia subtype & 0.570 ($-$0.030; $-$0.050 to $-$0.010) & '
-                        '0.570 ($-$0.030; $-$0.050 to $-$0.010) \\\\')
+    assert rows[-1] == ('ICD-coded dementia subtype & 0.560 ($-$0.040; $-$0.060 to $-$0.020) & '
+                        '0.560 ($-$0.040; $-$0.060 to $-$0.020) \\\\')
     assert body(written[0]['tab_inhospital.tex'])[2].endswith('& --  \\\\'.replace('  ', ' ')), \
         'a split without a result shows --'
 
@@ -135,6 +135,8 @@ def test_comparison_and_preference(written):
     assert rows[1 + list(ROWS)[1:].index('LDA_notes')].split(' & ')[5] == 'yes'
     assert rows[1 + list(ROWS)[1:].index('A3')].endswith('& no & yes \\\\')
     assert rows[-1].startswith('ICD-coded dementia subtype') and rows[-1].endswith('& n/a & n/a \\\\')
+    post_hoc = rows[1 + list(ROWS)[1:].index('A2r')]
+    assert '(post hoc)' in post_hoc and post_hoc.endswith('& n/a & n/a \\\\'), 'outside the preference rule'
 
 
 def test_auprc_and_coefficients(written):

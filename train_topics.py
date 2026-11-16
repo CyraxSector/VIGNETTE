@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from topic_model import (Encoder, MixturePriorModel, TopicModel, completion_score, completion_split, pad,
+from topic_model import (KNOWLEDGE, Encoder, MixturePriorModel, TopicModel, completion_score, completion_split, pad,
                          token_types)
 
 SPLITS = ['train', 'validation', 'test', 'temporal_test']
@@ -178,7 +178,7 @@ def load(data_dir):
 
 def load_knowledge(cfg, data_dir):
     # The knowledge-edge GAT takes its edges from the build (cohort/knowledge_edges.py)
-    return np.load(f'{data_dir}/knowledge.npy') if cfg['encoder'] == 'gat_knowledge' else None
+    return np.load(f'{data_dir}/knowledge.npy') if cfg['encoder'] in KNOWLEDGE else None
 
 
 def write_parquet(df, path):
@@ -274,7 +274,7 @@ def main(argv=None):
     parser.add_argument('--data_dir', type=str, default=f'{home}/vignette_abnlab_rx24_notes')
     parser.add_argument('--out_dir', type=str, help='output directory (single run or grid)')
     parser.add_argument('--config', type=str, help='JSON file overriding DEFAULTS')
-    parser.add_argument('--knowledge', type=str, help='.npy V x V boolean adjacency (gat_knowledge only)')
+    parser.add_argument('--knowledge', type=str, help='.npy V x V boolean adjacency (knowledge-edge GATs only)')
     parser.add_argument('--t', type=int, help='number of topics (single run)')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--grid', action='store_true', help=f'hyperparameter grid at T={GRID_T}, seed 0')

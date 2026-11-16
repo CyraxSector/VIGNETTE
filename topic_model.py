@@ -50,7 +50,9 @@ def complete_graph(mask):
 
 
 TYPES = ['phe', 'lab', 'rx', 'note', 'hfrs', 'goc', 'dx']
-ENCODERS = ['ff', 'gat', 'gat_residual', 'gat_knowledge']
+ENCODERS = ['ff', 'gat', 'gat_residual', 'gat_knowledge', 'gat_knowledge_residual']
+KNOWLEDGE = {'gat_knowledge', 'gat_knowledge_residual'}
+RESIDUAL = {'gat_residual', 'gat_knowledge_residual'}
 
 
 def token_types(vocab):
@@ -99,8 +101,8 @@ class Encoder(nn.Module):
         super().__init__()
         if kind not in ENCODERS:
             raise ValueError(f'unknown encoder: {kind}')
-        if (kind == 'gat_knowledge') != (knowledge is not None):
-            raise ValueError('knowledge edges are required for gat_knowledge and used only there')
+        if (kind in KNOWLEDGE) != (knowledge is not None):
+            raise ValueError('knowledge edges are required for the knowledge-edge GATs and used only there')
         self.kind, self.mask_rate = kind, mask_rate
         self.register_buffer('types', types)
         self.embed = nn.Embedding(len(types), dim, padding_idx=0)
@@ -110,7 +112,7 @@ class Encoder(nn.Module):
         else:
             self.readout = nn.Parameter(torch.empty(dim))
             nn.init.normal_(self.readout, std=dim ** -0.5)
-            self.layers = nn.ModuleList([GATLayer(dim, heads, dropout, alpha, residual=kind == 'gat_residual')
+            self.layers = nn.ModuleList([GATLayer(dim, heads, dropout, alpha, residual=kind in RESIDUAL)
                                          for _ in range(layers)])
         if knowledge is not None:
             pad_k = torch.zeros(len(types), len(types), dtype=torch.bool)
@@ -119,7 +121,7 @@ class Encoder(nn.Module):
 
     def graph(self, tokens, mask):
         adj = complete_graph(mask)
-        if self.kind == 'gat_knowledge':
+        if self.kind in KNOWLEDGE:
             eye = torch.eye(mask.shape[1], dtype=torch.bool, device=mask.device)
             adj = adj & (self.knowledge[tokens.unsqueeze(2), tokens.unsqueeze(1)] | eye)
         return with_readout(adj, mask)

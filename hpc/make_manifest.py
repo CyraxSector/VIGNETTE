@@ -15,11 +15,13 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, 'evaluate')]
 from topic_harness import T_RANGE  # noqa: E402
 from train_topics import DEFAULTS, GRID, GRID_T, admissibility, grid_combos  # noqa: E402
 
-GRID_ENCODERS = ['ff', 'gat', 'gat_residual', 'gat_knowledge']
+GRID_ENCODERS = ['ff', 'gat', 'gat_residual', 'gat_knowledge', 'gat_knowledge_residual']
 # Configuration: encoder and input build
 CONFIGS = {'P': ('gat', 'notes'), 'A1': ('ff', 'notes'), 'A3': ('gat', 'structured'),
            'A4': ('gat', 'notes_only'), 'A6': ('gat_residual', 'notes'), 'A5': ('gat', 'notes'),
-           'A2': ('gat_knowledge', 'notes')}
+           'A2': ('gat_knowledge', 'notes'),
+           # Post hoc, after the A2 results (spec change log 2026-11-16)
+           'A2r': ('gat_knowledge_residual', 'notes')}
 # A5: VaDE prior, with Adam beta1 = 0.9 as in VaDE (beta1 = 0.99 is from the ProdLDA reference code)
 OVERRIDES = {'A5': {'prior': 'mixture_of_gaussians', 'adam_beta1': 0.9}}
 SEEDS = range(6)

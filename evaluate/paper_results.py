@@ -19,9 +19,12 @@ T_RANGE = [4, 6, 8, 10, 12, 15, 20]
 # Report key -> (row label, input)
 ROWS = {'P': ('P: GAT', 'notes + structured'), 'A1': ('A1: feed-forward', 'notes + structured'),
         'A2': ('A2: GAT, knowledge edges', 'notes + structured'),
+        'A2r': ('A2r: GAT, knowledge edges, skip connections (post hoc)', 'notes + structured'),
         'A6': ('A6: GAT, skip connections', 'notes + structured'), 'A3': ('A3: GAT', 'structured'),
         'A4': ('A4: GAT', 'notes only'), 'LDA_notes': ('LDA', 'notes + structured'),
         'LDA_structured': ('LDA', 'structured')}
+# Added after results were seen: shown, but outside the preference rule (spec change log 2026-11-16)
+POST_HOC = {'A2r'}
 # Configurations with no admissible T: reported in the T-selection table only
 NO_T = {'A5': ('A5: GAT, mixture-of-Gaussians prior', 'notes + structured')}
 SPLITS = [('test', 'Test'), ('temporal_test', 'Temporal test')]
@@ -159,8 +162,11 @@ def comparison_table(comp, keys):
                 m = boot_row(comp, outcome, s).get('methods', {}).get(key)
                 cells.append('--' if m is None else f"{signed(m['primary_minus'])} ({interval(m['primary_minus_ci'])})")
         pref = comp['preference']
-        cells += ['yes' if pref.get(f'{primary} over {key}', {}).get('preferred') else ('n/a' if key == ICD else 'no'),
-                  'yes' if pref.get(f'{key} over {primary}', {}).get('preferred') else ('n/a' if key == ICD else 'no')]
+        if key == ICD or key in POST_HOC:
+            cells += ['n/a', 'n/a']
+        else:
+            cells += ['yes' if pref.get(f'{primary} over {key}', {}).get('preferred') else 'no',
+                      'yes' if pref.get(f'{key} over {primary}', {}).get('preferred') else 'no']
         rows.append(cells)
     head = ['Compared with', '1-year death: test', 'temporal', 'Readmission: test', 'temporal',
             f'{tex(primary)} preferred', f'Preferred over {tex(primary)}']
@@ -169,7 +175,8 @@ def comparison_table(comp, keys):
                  f'Difference in C-index (1-year death) and AUROC (30-day readmission), {tex(primary)} minus the other '
                  'method, with 95\\% paired bootstrap interval. Preferred: the pre-specified rule (meets every '
                  'acceptance criterion the other meets; improves replication, discrimination or marker hypotheses; '
-                 'no new red confounding flag). n/a: the ICD subtype is not a topic model.')
+                 'no new red confounding flag). n/a: the ICD subtype is not a topic model; post hoc analyses are outside the '
+                 'rule.')
 
 
 def auprc_table(comp, keys):
@@ -322,7 +329,8 @@ def characteristics_table(c, names, order):
 
 def grid_table(grid):
     names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections',
-             'gat_knowledge': 'E3: GAT, knowledge edges'}
+             'gat_knowledge': 'E3: GAT, knowledge edges',
+             'gat_knowledge_residual': 'E3r: GAT, knowledge edges, skip connections (post hoc)'}
     rows = []
     for e, g in grid.items():
         sel = g['selected']
