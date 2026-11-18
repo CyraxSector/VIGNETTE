@@ -176,7 +176,7 @@ ELIXHAUSER_WEIGHTS = {'chf': 7, 'carit': 5, 'valv': -1, 'pcd': 4, 'pvd': 2, 'hyp
                       'depre': -3}
 ELIXHAUSER_HIERARCHY = [('diabunc', 'diabc'), ('solidtum', 'metacanc'), ('hypunc', 'hypc')]
 
-# Every patient in the cohort has dementia, so it carries no information (spec 0.14)
+# Every patient in the cohort has dementia, so it carries no information
 DEMENTIA = {'charlson': {'dementia'}, 'hfrs': {'F00', 'F01', 'F03', 'G30', 'G31'}}
 
 
