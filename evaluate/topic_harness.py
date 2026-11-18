@@ -154,14 +154,17 @@ def stability_row(res):
             'accepted': bool((cos >= 0.8).mean() >= 0.8 and cos.min() >= 0.6)}
 
 
-def choose_t(provider):
+def choose_t(provider, fixed=None):
+    # fixed: score this T instead of choosing one (post hoc checks only); it must be admissible
     rows, models = {}, {}
-    for t in T_RANGE:
+    for t in ([fixed] if fixed else T_RANGE):
         rows[t], models[t] = provider.stability(t)
         print(f'T={t}: {rows[t].get("mean_stability", "inadmissible")}', flush=True)
     ok = {t: r['mean_stability'] for t, r in rows.items() if r['admissible']}
     if not ok:
         return None, rows, None
+    if fixed:
+        return fixed, rows, models[fixed]
     best = max(ok.values())
     t = min(t for t, v in ok.items() if v >= best - 0.02)
     return t, rows, models[t]
@@ -379,6 +382,7 @@ def main():
     parser.add_argument('--theta_out', type=str, help='optional parquet of clr(theta) for the secondary cluster analysis')
     parser.add_argument('--predictions_out', type=str,
                         help='optional parquet of held-out outcome scores, for the paired bootstrap (compare_methods.py)')
+    parser.add_argument('--t', type=int, choices=T_RANGE, help='score this T instead of choosing one (post hoc checks)')
     parser.add_argument('--n_boot', type=int, default=100)
     parser.add_argument('--n_jobs', type=int, default=-1)
     args = parser.parse_args()
@@ -400,8 +404,10 @@ def main():
         report = {'model': args.model, 'input': args.out_dir, 'n_boot': args.n_boot}
 
     preds = {'representation': [], 'icd_subtype': []}
-    t, report['t_selection'], model = choose_t(provider)
+    t, report['t_selection'], model = choose_t(provider, args.t)
     report['t'] = t
+    if args.t:
+        report['t_fixed'] = True
     if t is None:
         report['error'] = 'no admissible T'
     else:

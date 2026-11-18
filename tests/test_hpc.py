@@ -339,6 +339,21 @@ def test_runs_provider_stability_and_replication(fake_runs, monkeypatch):
     assert t == T3 and set(rows) == {T3}
 
 
+def test_choose_t_with_a_fixed_t():
+    class Stub:
+        seen = []
+
+        def stability(self, t):
+            self.seen.append(t)
+            return {'admissible': t != 10, 'mean_stability': {4: 0.9, 8: 0.95}.get(t, 0.5)}, f'model{t}'
+    stub = Stub()
+    assert choose_t(stub)[0] == 8
+    stub.seen.clear()
+    t, rows, model = choose_t(stub, 4)
+    assert (t, model, stub.seen, set(rows)) == (4, 'model4', [4], {4}), 'only the fixed T is scored'
+    assert choose_t(stub, 10)[0] is None, 'a fixed T must still be admissible'
+
+
 def test_runs_provider_checks_the_runs(fake_runs):
     tmp, ids, runs = fake_runs
     provider = RunsProvider(str(tmp / 'runs'), 'P', ids, VOCAB)
