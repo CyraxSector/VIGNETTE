@@ -327,6 +327,71 @@ def characteristics_table(c, names, order):
                  'destination among hospital survivors.')
 
 
+OUTCOME_NAMES = {'death_1y': '1-year death', 'readmit_30d': 'readmission'}
+PV_MODELS = [('MP', 'Dementia topics'), ('MG', 'General topics'), ('MC', 'Comorbidity scores'),
+             ('MCP', 'Comorbidity scores and dementia topics')]
+PV_PANELS = [('primary', 'Primary analysis (diagnosis codes of the index admission)'),
+             ('admission_time', 'Information available at admission')]
+PV_MAIN = [('death_1y', 'c_age_sex', 'c_with_representation'), ('readmit_30d', 'auroc_age_sex',
+                                                                 'auroc_with_representation')]
+PV_QUESTIONS = [('Q1', 'MC', 'Scores and dementia topics minus scores'),
+                ('Q2', 'MG', 'Dementia topics minus general topics'),
+                ('Q3', 'MC', 'Dementia topics minus scores (descriptive)')]
+
+
+def panel(title, width):
+    return [f'\\multicolumn{{{width}}}{{@{{}}l}}{{\\textit{{{title}}}}}']
+
+
+def prognostic_table(pv):
+    rows = []
+    for key, title in PV_PANELS:
+        models = pv[key]['models']
+        rows.append(panel(title, 5))
+        rows.append(['Age and sex only'] + [num(models['MP'][o][s][base]) for o, base, _ in PV_MAIN
+                                            for s, _ in SPLITS])
+        for m, name in PV_MODELS:
+            rows.append([f'+ {name}'] + [num(models[m][o][s][full]) for o, _, full in PV_MAIN for s, _ in SPLITS])
+    head = ['Model (with age and sex)', '1-year death: test', 'temporal', 'Readmission: test', 'temporal']
+    return table(head, rows, 'lcccc', 'Prognostic value against comorbidity and frailty scores and general topics.',
+                 'tab:prognostic',
+                 'C-index (1-year death) and AUROC (30-day readmission, hospital survivors) on held-out patients; '
+                 'models fitted on development patients. Dementia topics: P ($T=4$). General topics: the same model '
+                 'refitted on matched patients without dementia, applied to patients with dementia. Comorbidity '
+                 'scores: Charlson (without dementia), Elixhauser (van Walraven) and the Hospital Frailty Risk Score '
+                 '(without dementia categories). At admission: tokens from diagnosis codes removed, and scores from '
+                 'admissions in the 2 years before (with an indicator for any such admission).')
+
+
+def prognostic_compare_table(pv):
+    rows = []
+    for key, title in PV_PANELS:
+        a = pv[key]
+        rows.append(panel(title, 6))
+        for q, other, name in PV_QUESTIONS:
+            cells = []
+            for o, _, _ in PV_MAIN:
+                for s, _ in SPLITS:
+                    m = a['bootstrap'][q].get(f'{o}/{s}', {}).get('methods', {}).get(other)
+                    cells.append('--' if m is None else f"{signed(m['primary_minus'])} ({interval(m['primary_minus_ci'])})")
+            if q == 'Q1':
+                verdict = ', '.join(OUTCOME_NAMES[o] for o in a['answers']['Q1']['MCP_better_on']) or 'none'
+                verdict = f'topics add: {verdict}'
+            elif q == 'Q2':
+                p, g = a['answers']['Q2']['MP_better_on'], a['answers']['Q2']['MG_better_on']
+                verdict = (f"dementia better: {', '.join(OUTCOME_NAMES[o] for o in p)}" if p and not g else
+                           f"general better: {', '.join(OUTCOME_NAMES[o] for o in g)}" if g and not p else
+                           'no consistent difference')
+            else:
+                verdict = '--'
+            rows.append([name] + cells + [verdict])
+    head = ['Difference', '1-year death: test', 'temporal', 'Readmission: test', 'temporal', 'Conclusion']
+    return table(head, rows, 'lccccl', 'Paired comparisons of prognostic value.', 'tab:prognostic_compare',
+                 f"Difference in C-index or AUROC with 95\\% paired bootstrap interval ({pv['n_boot']} resamples). "
+                 'A model is better on an outcome if the interval lies above 0 on at least one held-out split and '
+                 'below 0 on none.')
+
+
 def grid_table(grid):
     names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections',
              'gat_knowledge': 'E3: GAT, knowledge edges',
@@ -466,6 +531,12 @@ def main(argv=None):
                 s = json.load(f)
             n, o = t8_names(args.step4_dir, topics) if t8 else (names, order)
             tables[f"tab_{file[:-5]}.tex"] = specificity_table(s, n, o, caption, label)
+    pv_path = os.path.join(args.step4_dir, 'prognostic_value.json')
+    if os.path.exists(pv_path):
+        with open(pv_path) as f:
+            pv = json.load(f)
+        tables['tab_prognostic.tex'] = prognostic_table(pv)
+        tables['tab_prognostic_compare.tex'] = prognostic_compare_table(pv)
     for name, text in tables.items():
         with open(os.path.join(args.out_dir, name), 'w') as f:
             f.write(text)

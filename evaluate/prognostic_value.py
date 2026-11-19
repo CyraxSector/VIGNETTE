@@ -37,7 +37,7 @@ def gem_bridge(gem_dir):
     # ICD-9 -> ICD-10 as for the frailty tokens (build_cohort.load_context_rules): CMS 2018 GEMs, no-map rows dropped
     gem = pd.read_csv(os.path.join(gem_dir, '2018_I9gem.txt'), sep=r'\s+', header=None,
                       names=['icd_code', 'icd10_code', 'flags'], dtype=str)
-    gem = gem[gem.flags.str[1] == '0']
+    gem = gem[gem['flags'].str[1] == '0']
     return gem.groupby('icd_code').icd10_code.agg(set).to_dict()
 
 
@@ -77,7 +77,13 @@ def score_frame(sets, points, bridge):
 def drop_columns(x, vocab, prefixes=(), tokens=()):
     tokens = set(tokens)
     keep = np.array([not t.startswith(tuple(prefixes)) and t not in tokens for t in vocab], dtype=float)
-    return {s: m.multiply(keep).tocsr() for s, m in x.items()}, int((keep == 0).sum())
+    out = {}
+    for s, m in x.items():
+        # The encoder reads tokens from the sparsity pattern, so zeroed entries must be removed.
+        d = m.multiply(keep).tocsr()
+        d.eliminate_zeros()
+        out[s] = d
+    return out, int((keep == 0).sum())
 
 
 def topic_theta(run_dir, x, vocab, device='cpu'):

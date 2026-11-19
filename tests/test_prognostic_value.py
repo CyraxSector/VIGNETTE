@@ -13,6 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'evaluate'), os.path.join(ROOT, 'cohort')]
 
 import prognostic_value as pv  # noqa: E402
+from topic_model import pad  # noqa: E402
 
 
 def test_diagnosis_sets_use_index_and_earlier_admissions_only():
@@ -43,11 +44,20 @@ def test_scores_bridge_icd9_for_hfrs():
     assert pv.scores([(10, 'F03.90')], points, {})['charlson_conditions'] == set(), 'dementia is not reported'
 
 
+def test_gem_bridge_drops_no_map_rows(tmp_path):
+    (tmp_path / '2018_I9gem.txt').write_text('7812  R268   00000\n7812  R2689  00000\n4280  I509   00000\n'
+                                              'V9999 NoDx   11000\n')
+    assert pv.gem_bridge(tmp_path) == {'7812': {'R268', 'R2689'}, '4280': {'I509'}}
+
+
 def test_drop_columns():
     vocab = ['phe:401', 'hfrs:R26', 'goc:dnr', 'dx:delirium', 'lab:1_(3)', 'rx:aspirin', 'rx:donepezil', 'note:C1']
     x = {'train': csr_matrix(np.ones((2, len(vocab))))}
     out, n = pv.drop_columns(x, vocab, prefixes=pv.DX_PREFIXES)
     assert n == 4 and out['train'].toarray()[0].tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+    tokens, mask = pad(out['train'])
+    assert out['train'].nnz == 8 and mask.sum() == 8, 'removed tokens are gone from the sparsity pattern'
+    assert set(tokens[mask].tolist()) == {5, 6, 7, 8}, 'only lab, rx and note tokens remain (index + 1)'
     out, n = pv.drop_columns(x, vocab, tokens=['rx:donepezil'])
     assert n == 1 and out['train'].sum() == 2 * (len(vocab) - 1)
     assert x['train'].sum() == 2 * len(vocab), 'the input is not changed'

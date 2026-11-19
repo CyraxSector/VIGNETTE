@@ -193,3 +193,41 @@ def test_t_selection_row_without_admissible_t():
     r = {'t': None, 't_selection': {str(t): {'admissible': False} for t in T_RANGE}}
     rows = body(paper_results.t_selection_table({'A5': r}))
     assert rows[1].split(' & ')[1:] == ['--'] * len(T_RANGE) + ['-- \\\\']
+
+
+def prognostic_value():
+    def model(c, a):
+        return {'death_1y': {s: {'c_age_sex': 0.57, 'c_with_representation': c} for s in ['test', 'temporal_test']},
+                'readmit_30d': {s: {'auroc_age_sex': 0.6, 'auroc_with_representation': a}
+                                for s in ['test', 'temporal_test']}}
+
+    def boot(other, d):
+        return {f'{o}/{s}': {'methods': {other: {'primary_minus': d, 'primary_minus_ci': [d - 0.01, d + 0.01]}}}
+                for o in ['death_1y', 'readmit_30d'] for s in ['test', 'temporal_test']}
+    panel = {'models': {'MP': model(0.64, 0.66), 'MG': model(0.65, 0.66), 'MC': model(0.63, 0.61),
+                        'MCP': model(0.66, 0.65)},
+             'bootstrap': {'Q1': boot('MC', 0.03), 'Q2': boot('MG', -0.015), 'Q3': boot('MC', 0.0)},
+             'answers': {'Q1': {'MCP_better_on': ['death_1y', 'readmit_30d']},
+                         'Q2': {'MP_better_on': [], 'MG_better_on': ['death_1y']}}}
+    return {'n_boot': 1000, 'primary': panel, 'admission_time': panel}
+
+
+def test_prognostic_tables():
+    rows = body(paper_results.prognostic_table(prognostic_value()))
+    assert rows[0] == '\\multicolumn{5}{@{}l}{\\textit{Primary analysis (diagnosis codes of the index admission)}} \\\\'
+    assert rows[1] == 'Age and sex only & 0.570 & 0.570 & 0.600 & 0.600 \\\\'
+    assert rows[2] == '+ Dementia topics & 0.640 & 0.640 & 0.660 & 0.660 \\\\'
+    assert rows[5] == '+ Comorbidity scores and dementia topics & 0.660 & 0.660 & 0.650 & 0.650 \\\\'
+    assert len(rows) == 2 * 6 and rows[6].startswith('\\multicolumn{5}{@{}l}{\\textit{Information available')
+    rows = body(paper_results.prognostic_compare_table(prognostic_value()))
+    assert rows[1] == ('Scores and dementia topics minus scores & +0.030 (+0.020 to +0.040) & +0.030 (+0.020 to +0.040) '
+                       '& +0.030 (+0.020 to +0.040) & +0.030 (+0.020 to +0.040) & topics add: 1-year death, '
+                       'readmission \\\\')
+    assert rows[2].startswith('Dementia topics minus general topics & $-$0.015 ($-$0.025 to $-$0.005)')
+    assert rows[2].endswith('& general better: 1-year death \\\\')
+    assert rows[3].endswith('& -- \\\\') and len(rows) == 2 * 4
+
+
+def test_prognostic_tables_written_when_results_exist(tmp_path, written):
+    _, out = written
+    assert not (out / 'tab_prognostic.tex').exists(), 'optional'
