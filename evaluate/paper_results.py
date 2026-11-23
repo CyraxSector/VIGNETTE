@@ -392,6 +392,71 @@ def prognostic_compare_table(pv):
                  'below 0 on none.')
 
 
+CAL_OUTCOMES = [('death_1y', '1-year death'), ('readmit_30d', '30-day readmission (hospital survivors)'),
+                ('in_hospital_death', 'In-hospital death')]
+CAL_MODELS = [('M0', 'Age and sex only')] + [(m, f'+ {name}') for m, name in PV_MODELS]
+
+
+def calibration_table(pv):
+    rows = []
+    for key, title in PV_PANELS:
+        for o, name in CAL_OUTCOMES:
+            rows.append(panel(f'{title}: {name}', 7))
+            for m, label in CAL_MODELS:
+                c = pv[key]['calibration'][m][o]
+                rows.append([label] + [num(c[s][k], 2) for s, _ in SPLITS
+                                       for k in ['slope', 'intercept', 'expected_observed']])
+    head = ['Model (with age and sex)', 'Test: slope', 'intercept', 'E/O', 'Temporal: slope', 'intercept', 'E/O']
+    return table(head, rows, 'lcccccc', 'Calibration of the prognostic-value models on held-out patients '
+                 '(descriptive).', 'tab:calibration',
+                 'Slope: logistic regression of the outcome on the logit of the predicted risk (1 is ideal; above 1, '
+                 'predictions too cautious; below 1, too extreme). Intercept: calibration-in-the-large, with the logit '
+                 'as offset (0 is ideal; above 0, risks too low on average). E/O: expected over observed events. '
+                 '1-year death: risk at 365 days from the Cox model with a Breslow baseline hazard from development '
+                 'patients. No model was recalibrated.')
+
+
+def calibration_figure(pv, path):
+    # Primary analysis, main outcomes: observed against predicted risk by risk group; suppressed groups left out
+    cal = pv['primary']['calibration']
+    series = [('MP', 'Dementia topics'), ('MC', 'Comorbidity scores'), ('MCP', 'Scores and dementia topics')]
+    colors = list(COLORS.values())
+    fig, axes = plt.subplots(2, 2, figsize=(6.4, 6.4))
+    for row, (o, name) in zip(axes, CAL_OUTCOMES[:2]):
+        groups = [g for m, _ in series for s, _ in SPLITS for g in cal[m][o][s]['groups']]
+        hi = 1.1 * max([g['mean_predicted'] for g in groups] + [g['observed'] or 0 for g in groups])
+        for ax, (s, split) in zip(row, SPLITS):
+            ax.plot([0, hi], [0, hi], color=MUTED, linewidth=0.8, linestyle=(0, (3, 3)))
+            for (m, label), color in zip(series, colors):
+                pts = [(g['mean_predicted'], g['observed']) for g in cal[m][o][s]['groups']
+                       if g['observed'] is not None]
+                if pts:
+                    x, y = zip(*pts)
+                    ax.plot(x, y, color=color, linewidth=2, marker='o', markersize=4.5, label=label,
+                            markeredgecolor='white', markeredgewidth=0.8)
+            ax.set_xlim(0, hi)
+            ax.set_ylim(0, hi)
+            ax.set_aspect('equal')
+            ax.set_title(f'{name.split(" (")[0]}: {split.lower()}', fontsize=8.5, color=INK, loc='left',
+                         fontweight='bold')
+            ax.tick_params(colors=MUTED, labelsize=7, length=3)
+            ax.grid(color=GRID, linewidth=0.6)
+            ax.set_axisbelow(True)
+            for side in ['top', 'right']:
+                ax.spines[side].set_visible(False)
+            for side in ['bottom', 'left']:
+                ax.spines[side].set_color(GRID)
+    fig.supxlabel('Mean predicted risk in the group', fontsize=7.5, color=MUTED)
+    fig.supylabel('Observed rate in the group', fontsize=7.5, color=MUTED)
+    handles = [plt.Line2D([], [], color=c, linewidth=2, marker='o', markersize=4.5) for c in colors]
+    handles.append(plt.Line2D([], [], color=MUTED, linewidth=0.8, linestyle=(0, (3, 3))))
+    fig.legend(handles, [label for _, label in series] + ['Perfect calibration'], loc='upper center', ncol=4,
+               frameon=False, fontsize=7.5)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def grid_table(grid):
     names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections',
              'gat_knowledge': 'E3: GAT, knowledge edges',
@@ -537,6 +602,9 @@ def main(argv=None):
             pv = json.load(f)
         tables['tab_prognostic.tex'] = prognostic_table(pv)
         tables['tab_prognostic_compare.tex'] = prognostic_compare_table(pv)
+        if 'calibration' in pv['primary']:
+            tables['tab_calibration.tex'] = calibration_table(pv)
+            calibration_figure(pv, os.path.join(args.out_dir, 'fig_calibration.pdf'))
     for name, text in tables.items():
         with open(os.path.join(args.out_dir, name), 'w') as f:
             f.write(text)

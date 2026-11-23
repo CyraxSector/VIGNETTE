@@ -214,20 +214,42 @@ def prognostic_value():
 
 def test_prognostic_tables():
     rows = body(paper_results.prognostic_table(prognostic_value()))
-    assert rows[0] == '\\multicolumn{5}{@{}l}{\\textit{Primary analysis (diagnosis codes of the index admission)}} \\\\'
-    assert rows[1] == 'Age and sex only & 0.570 & 0.570 & 0.600 & 0.600 \\\\'
-    assert rows[2] == '+ Dementia topics & 0.640 & 0.640 & 0.660 & 0.660 \\\\'
-    assert rows[5] == '+ Comorbidity scores and dementia topics & 0.660 & 0.660 & 0.650 & 0.650 \\\\'
-    assert len(rows) == 2 * 6 and rows[6].startswith('\\multicolumn{5}{@{}l}{\\textit{Information available')
+    assert rows[1] == '\\multicolumn{5}{@{}l}{\\textit{Primary analysis (diagnosis codes of the index admission)}} \\\\'
+    assert rows[2] == 'Age and sex only & 0.570 & 0.570 & 0.600 & 0.600 \\\\'
+    assert rows[3] == '+ Dementia topics & 0.640 & 0.640 & 0.660 & 0.660 \\\\'
+    assert rows[6] == '+ Comorbidity scores and dementia topics & 0.660 & 0.660 & 0.650 & 0.650 \\\\'
+    assert len(rows) == 1 + 2 * 6 and rows[7].startswith('\\multicolumn{5}{@{}l}{\\textit{Information available')
     rows = body(paper_results.prognostic_compare_table(prognostic_value()))
-    assert rows[1] == ('Scores and dementia topics minus scores & +0.030 (+0.020 to +0.040) & +0.030 (+0.020 to +0.040) '
-                       '& +0.030 (+0.020 to +0.040) & +0.030 (+0.020 to +0.040) & topics add: 1-year death, '
-                       'readmission \\\\')
-    assert rows[2].startswith('Dementia topics minus general topics & $-$0.015 ($-$0.025 to $-$0.005)')
-    assert rows[2].endswith('& general better: 1-year death \\\\')
-    assert rows[3].endswith('& -- \\\\') and len(rows) == 2 * 4
+    cell = '+0.030 (+0.020 to +0.040)'
+    assert rows[2] == (f'Scores and dementia topics minus scores & {cell} & {cell} & {cell} & {cell} & '
+                       'topics add: 1-year death, readmission \\\\')
+    assert rows[3].startswith('Dementia topics minus general topics & $-$0.015 ($-$0.025 to $-$0.005)')
+    assert rows[3].endswith('& general better: 1-year death \\\\')
+    assert rows[4].endswith('& -- \\\\') and len(rows) == 1 + 2 * 4
 
 
-def test_prognostic_tables_written_when_results_exist(tmp_path, written):
+def with_calibration(pv):
+    groups = [{'n': 64, 'mean_predicted': 0.05, 'observed': None}, {'n': 64, 'mean_predicted': 0.2, 'observed': 0.25}]
+    cal = {m: {o: {s: {'slope': 1.234, 'intercept': -0.004, 'expected_observed': 0.9, 'groups': groups}
+                   for s in ['test', 'temporal_test']} for o in ['death_1y', 'readmit_30d', 'in_hospital_death']}
+           for m in ['M0', 'MP', 'MG', 'MC', 'MCP']}
+    for key in ['primary', 'admission_time']:
+        pv[key] = {**pv[key], 'calibration': cal}
+    return pv
+
+
+def test_calibration_table_and_figure(tmp_path):
+    rows = body(paper_results.calibration_table(with_calibration(prognostic_value())))
+    assert rows[1] == ('\\multicolumn{7}{@{}l}{\\textit{Primary analysis (diagnosis codes of the index admission): '
+                       '1-year death}} \\\\')
+    assert rows[2] == 'Age and sex only & 1.23 & 0.00 & 0.90 & 1.23 & 0.00 & 0.90 \\\\', 'no "-0.00"'
+    assert rows[3].startswith('+ Dementia topics & ') and rows[6].startswith('+ Comorbidity scores and dementia')
+    assert len(rows) == 1 + 2 * 3 * 6
+    path = tmp_path / 'fig.pdf'
+    paper_results.calibration_figure(with_calibration(prognostic_value()), path)
+    assert path.stat().st_size > 0
+
+
+def test_prognostic_tables_are_optional(written):
     _, out = written
     assert not (out / 'tab_prognostic.tex').exists(), 'optional'

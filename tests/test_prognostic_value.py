@@ -100,7 +100,7 @@ def synthetic(n=1500, seed=0):
     coh['hospital_expire_flag'] = (rng.random(n) < 1 / (1 + np.exp(-(risk - 1)))).astype(int)
     coh['readmit_30d'] = ((rng.random(n) < 1 / (1 + np.exp(-(0.5 * burden - 2)))) &
                           (coh.hospital_expire_flag == 0)).astype(int)
-    split = np.array(['dev'] * 900 + ['test'] * 300 + ['temporal_test'] * 300)
+    split = np.repeat(['dev', 'test', 'temporal_test'], [n * 3 // 5, n // 5, n - n * 3 // 5 - n // 5])
     cohs = {s: coh[split == s] for s in ['dev', 'test', 'temporal_test']}
     scores = np.column_stack([burden + rng.normal(0, 0.3, n), burden + rng.normal(0, 0.3, n), rng.normal(0, 1, n)])
     topics = rng.dirichlet(np.ones(4), n)[:, 1:] * 10
@@ -116,7 +116,16 @@ def test_analyse_end_to_end():
     mc = out['models']['MC']
     assert mc['death_1y']['test']['gain'] > 0.05, 'the planted comorbidity signal is found'
     assert mc['covariates'] == ['C_0', 'C_1', 'C_2'] and len(out['models']['MCP']['covariates']) == 6
-    assert 'calibration_slope' in mc['readmit_30d']['test']
+    assert set(out['calibration']) == set(pv.MODELS) | {'M0'}
+    for model, cal in out['calibration'].items():
+        for outcome in ['death_1y', 'in_hospital_death', 'readmit_30d']:
+            for split in pv.HELD_OUT:
+                c = cal[outcome][split]
+                assert set(c) == {'slope', 'intercept', 'expected_observed', 'groups'}
+                assert 2 <= len(c['groups']) <= 10
+    # Models fitted on dev and applied to patients from the same population are roughly calibrated
+    death = out['calibration']['MC']['death_1y']['temporal_test']
+    assert death['expected_observed'] == pytest.approx(1, abs=0.25) and death['slope'] == pytest.approx(1, abs=0.4)
     # Noise topics add nothing to the scores; identical topics cannot differ
     assert out['answers']['Q1']['MCP_better_on'] == []
     assert out['answers']['Q2']['MP_better_on'] == [] and out['answers']['Q2']['MG_better_on'] == []
@@ -138,3 +147,53 @@ def test_calibration_slope_is_one_for_true_probabilities():
     y = (rng.random(20000) < p).astype(int)
     assert pv.calibration_slope(y, p) == pytest.approx(1.0, abs=0.08)
     assert pv.calibration_slope(y, np.clip(p * 1.5, 0, 0.99)) < 1
+    assert pv.calibration_in_the_large(y, p) == pytest.approx(0, abs=0.05)
+    assert pv.calibration_in_the_large(y, p / 2) > 0.5, 'risks too low: observed above expected'
+    c = pv.calibration(y, p / 2)
+    assert c['expected_observed'] == pytest.approx(0.5, abs=0.03)
+
+
+def test_calibration_groups_size_and_suppression():
+    rng = np.random.default_rng(3)
+    p = rng.uniform(0.01, 0.3, 2000)
+    y = (rng.random(2000) < p).astype(int)
+    rows = pv.calibration_groups(y, p)
+    assert len(rows) == min(10, y.sum() // 20) and sum(r['n'] for r in rows) == 2000
+    means = [r['mean_predicted'] for r in rows]
+    assert means == sorted(means)
+    # 30 events -> 2 groups; the low-risk group has fewer than 10 events and its rate is hidden
+    p = np.r_[np.full(100, 0.02), np.full(100, 0.3)]
+    y = np.r_[np.zeros(95), np.ones(5), np.zeros(75), np.ones(25)].astype(int)
+    rows = pv.calibration_groups(y, p)
+    assert [r['observed'] for r in rows] == [None, 0.25] and rows[0]['mean_predicted'] == 0.02
+
+
+def test_breslow_by_hand_and_against_statsmodels():
+    t, e = np.array([1.0, 2, 2, 3]), np.array([True, True, False, True])
+    assert pv.breslow(t, e, np.zeros(4), 2.5) == pytest.approx(1 / 4 + 1 / 3)
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(400, 2))
+    t = rng.exponential(1 / np.exp(x @ [0.5, -0.3])) * 300
+    e = t <= 365
+    t = np.minimum(t, 365)
+    fit = pv.PHReg(t, x, status=e.astype(int)).fit()
+    times, cumhaz, _ = fit.baseline_cumulative_hazard[0]
+    # statsmodels gives the cumulative hazard just before each event time
+    expected = cumhaz[np.searchsorted(times, 200, 'right')]
+    lp = x @ fit.params
+    assert pv.breslow(t, e, lp, 200) == pytest.approx(expected, rel=1e-9)
+    shifted = pv.breslow(t, e, lp - lp.mean(), 200)
+    assert shifted * np.exp(-lp.mean()) == pytest.approx(expected, rel=1e-9), 'a shift of lp cancels in the risk'
+
+
+def test_cox_risk_reproduces_the_harness_and_is_calibrated():
+    blocks, cohs = synthetic(n=3000)
+    frames = []
+    pv.discrimination(blocks['C'], cohs, ['C_0', 'C_1', 'C_2'], frames)
+    risk = pv.cox_risk(blocks['C'], cohs)
+    for df in frames:
+        if df.outcome.iloc[0] == 'death_1y':
+            p, lp = risk['full', df.split.iloc[0]]
+            np.testing.assert_allclose(lp, df.score_full.values)
+            assert ((p > 0) & (p < 1)).all()
+            assert p.sum() / df.event.sum() == pytest.approx(1, abs=0.2)

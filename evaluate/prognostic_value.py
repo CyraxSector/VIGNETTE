@@ -13,15 +13,17 @@ import numpy as np
 import pandas as pd
 import torch
 from statsmodels.discrete.discrete_model import Logit
+from statsmodels.duration.hazard_regression import PHReg
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'evaluate'), os.path.join(ROOT, 'cohort')]
 
-import comorbidity_codes as cc  # noqa: E402
-from build_frozen import DEMENTIA_TOKENS  # noqa: E402
-from compare_methods import HELD_OUT, MAIN, bootstrap  # noqa: E402
-from topic_harness import discrimination, load_mimic, load_outputs, small, theta_features  # noqa: E402
-from train_topics import build, infer  # noqa: E402
+import comorbidity_codes as cc
+from build_frozen import DEMENTIA_TOKENS
+from compare_methods import HELD_OUT, MAIN, bootstrap
+from topic_harness import (base_cov, discrimination, load_mimic, load_outputs, small, survival,
+                           theta_features)
+from train_topics import build, infer
 
 SPLITS = ['train', 'validation', 'test', 'temporal_test']
 # Tokens derived from diagnosis codes, which cover the whole stay
@@ -119,6 +121,70 @@ def calibration_slope(y, p):
     return round(float(fit.params[1]), 3)
 
 
+def calibration_in_the_large(y, p):
+    # Intercept of a logistic model with the logit of the predicted risk as offset
+    p = np.clip(p, 1e-9, 1 - 1e-9)
+    fit = Logit(y, np.ones((len(p), 1)), offset=np.log(p / (1 - p))).fit(disp=0)
+    return round(float(fit.params[0]), 3)
+
+
+def calibration_groups(y, p, per_group=20, max_groups=10, min_cell=10):
+    # Quantile groups of predicted risk about `per_group` events each; observed rate hidden for small cells
+    k = int(np.clip(y.sum() // per_group, 2, max_groups))
+    group = pd.qcut(pd.Series(p).rank(method='first'), k, labels=False).values
+    rows = []
+    for g in range(k):
+        yg, pg = y[group == g], p[group == g]
+        events = int(yg.sum())
+        rows.append({'n': small(len(yg)), 'mean_predicted': round(float(pg.mean()), 4),
+                     'observed': round(float(yg.mean()), 4) if min(events, len(yg) - events) >= min_cell else None})
+    return rows
+
+
+def calibration(y, p):
+    y = np.asarray(y).astype(int)
+    return {'slope': calibration_slope(y, p), 'intercept': calibration_in_the_large(y, p),
+            'expected_observed': round(float(p.sum() / y.sum()), 3), 'groups': calibration_groups(y, p)}
+
+
+def breslow(t, e, lp, horizon):
+    # Breslow baseline cumulative hazard at `horizon` for linear predictors lp
+    w = np.exp(lp)
+    times, deaths = np.unique(t[e & (t <= horizon)], return_counts=True)
+    return float(sum(d / w[t >= u].sum() for u, d in zip(times, deaths)))
+
+
+def cox_risk(feat, cohs, horizon=365):
+    # Risk of the event by `horizon` from the harness's Cox models
+    t, e = survival(cohs['dev'])
+    out = {}
+    for kind, design in [('full', lambda s: np.column_stack([feat[s], base_cov(cohs[s])])),
+                         ('base', lambda s: base_cov(cohs[s]))]:
+        fit = PHReg(t, design('dev'), status=e.astype(int)).fit()
+        shift = float((design('dev') @ fit.params).mean())  # avoids overflow; cancels in the risk
+        h0 = breslow(t, e, design('dev') @ fit.params - shift, horizon)
+        for s in ['test', 'temporal_test']:
+            lp = design(s) @ fit.params
+            out[kind, s] = (1 - np.exp(-h0 * np.exp(lp - shift)), lp)
+    return out
+
+
+def calibrate(frames, feat, cohs):
+    # Calibration of the model with the representation ('full') and of age and sex alone ('base'), per outcome/split
+    cox = cox_risk(feat, cohs)
+    out = {'full': {}, 'base': {}}
+    for df in frames:
+        outcome, split = df.outcome.iloc[0], df.split.iloc[0]
+        for kind in out:
+            p = df[f'score_{kind}'].values
+            if outcome == 'death_1y':
+                p, lp = cox[kind, split]
+                if not np.allclose(lp, df[f'score_{kind}'].values):
+                    raise ValueError('the refitted Cox model does not reproduce the harness scores')
+            out[kind].setdefault(outcome, {})[split] = calibration(df.event.values, p)
+    return out
+
+
 def to_preds(frames):
     return {(df.outcome.iloc[0], df.split.iloc[0]):
             {c: df[c].values for c in ['subject_id', 'score_full', 'score_base', 'event', 'time'] if c in df}
@@ -159,19 +225,18 @@ def answers(boot):
 
 def analyse(blocks, cohs, n_boot, seed):
     # blocks: {'P' | 'G' | 'C': {split: matrix}}; models fitted on development patients as in the harness
-    reports, preds = {}, {}
+    reports, preds, cal = {}, {}, {}
     for model, parts in MODELS.items():
         names = [f'{b}_{i}' for b in parts for i in range(blocks[b]['dev'].shape[1])]
         feat = {s: np.column_stack([blocks[b][s] for b in parts]) for s in ['dev', 'test', 'temporal_test']}
         frames = []
-        res = discrimination(feat, cohs, names, frames)
-        for df in frames:
-            outcome, split = df.outcome.iloc[0], df.split.iloc[0]
-            if outcome != 'death_1y' and isinstance(res.get(outcome, {}).get(split), dict):
-                res[outcome][split]['calibration_slope'] = calibration_slope(df.event.values, df.score_full.values)
-        reports[model], preds[model] = res, to_preds(frames)
+        reports[model] = discrimination(feat, cohs, names, frames)
+        preds[model] = to_preds(frames)
+        c = calibrate(frames, feat, cohs)
+        cal[model] = c['full']
+        cal['M0'] = c['base']  # age and sex alone: the same model whichever representation is added
     boot = {q: bootstrap({a: preds[a], b: preds[b]}, a, n_boot, seed) for q, (a, b) in QUESTIONS.items()}
-    return {'models': reports, 'bootstrap': boot, 'answers': answers(boot)}
+    return {'models': reports, 'calibration': cal, 'bootstrap': boot, 'answers': answers(boot)}
 
 
 def prevalence(frame, col):
