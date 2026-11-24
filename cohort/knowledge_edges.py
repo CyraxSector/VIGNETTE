@@ -240,7 +240,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Knowledge edges for the knowledge-edge GAT (A2)')
     parser.add_argument('--build_dir', type=str, default=f'{home}/derived/vignette_abnlab_rx24_notes')
     parser.add_argument('--umls_dir', type=str, default=f'{home}/maps/umls_full', help='MRCONSO, MRREL, MRCUI')
-    parser.add_argument('--mrmap', type=str, default=f'{home}/maps/umls_full/2026AB/META/MRMAP.RRF')
+    parser.add_argument('--mrmap', type=str, default=f'{home}/maps/umls_full/MRMAP.RRF')
     parser.add_argument('--phecode_map', type=str, default=f'{home}/maps/Phecode_map_v1_2_icd9_icd10cm.csv')
     parser.add_argument('--phecode_defs', type=str, default=f'{home}/maps/phecode_definitions1.2.csv')
     parser.add_argument('--isa', choices=['transitive', 'direct'], default='direct')
