@@ -65,3 +65,59 @@ def test_reference_end_to_end(tmp_path):
     assert out['vocabulary'] == 3 and len(out['against_a3_on_shared']['cosine']) == 2
     run = json.load(open(tmp_path / 'out' / 'run' / 'run.json'))
     assert run['config']['encoder'] == 'ff' and run['t'] == 2 and run['name'] == 'reference'
+
+
+def test_token_matrix_follows_patient_and_vocab_order():
+    tokens = pd.DataFrame({'uniquepid': ['B', 'A', 'A', 'C', 'A'],
+                           'token': ['rx:a', 'phe:401', 'rx:z', 'rx:b', 'phe:401']})
+    x = er.token_matrix(tokens, ['A', 'B', 'D'], VOCAB)
+    assert x.toarray().tolist() == [[0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]]
+
+
+def test_largest_hospitals_hold_at_least_half():
+    coh = pd.DataFrame({'hospitalid': ['h1'] * 5 + ['h2'] * 3 + ['h3'] * 2 + ['h4'] * 2})
+    assert er.largest_hospitals(coh) == {'h1', 'h2'}
+    assert er.largest_hospitals(pd.DataFrame({'hospitalid': ['h1'] * 6 + ['h2'] * 6})) == {'h1'}
+
+
+def test_outcome_model_recovers_a_topic_effect():
+    rng = np.random.default_rng(0)
+
+    def cohort(n):
+        theta = rng.dirichlet([1, 1, 1], n)
+        coh = pd.DataFrame({'age': rng.integers(60, 95, n), 'gender': rng.choice(['F', 'M'], n)})
+        coh['hospital_expire_flag'] = (rng.random(n) < 1 / (1 + np.exp(-(-3 + 4 * theta[:, 1])))).astype(int)
+        return theta, coh
+    out = er.outcome_model(*cohort(3000), *cohort(1500), n_boot=50)
+    assert out['auroc_with_topics'][0] > out['auroc_age_sex'][0] + 0.05
+    assert out['gain'][1] <= out['gain'][0] <= out['gain'][2]
+    assert 0.8 < out['calibration_with_topics']['expected_observed'] < 1.25
+
+
+def test_replication_end_to_end(tmp_path):
+    build(tmp_path / 'b', n=60)
+    a3 = tmp_path / 'a3'
+    a3.mkdir()
+    cfg = {'encoder': 'ff', 'dim': 8, 'heads': 1, 'layers': 1, 'max_epochs': 3, 'warmup': 1, 'batch_size': 16}
+    (a3 / 'run.json').write_text(json.dumps({'config': cfg, 't': 2, 'seed': 0}))
+    topics = pd.DataFrame({'token': VOCAB, 'beta_0': [0.4, 0.3, 0.2, 0.1], 'beta_1': [0.1, 0.1, 0.4, 0.4]})
+    write_parquet(topics, str(a3 / 'topics.parquet'))
+    er.reference(str(tmp_path / 'b'), str(a3), VOCAB, str(tmp_path / 'ref'), 'cpu')
+    rng = np.random.default_rng(1)
+    ids = np.concatenate([np.arange(60) + 100 * i for i in range(4)])
+    mimic = pd.DataFrame({'hadm_id': ids + 5000, 'age': rng.integers(60, 95, len(ids)),
+                          'gender': rng.choice(['F', 'M'], len(ids)),
+                          'hospital_expire_flag': (rng.random(len(ids)) < 0.3).astype(int)}, index=ids)
+    pids = [f'p{i}' for i in range(80)]
+    eicu = pd.DataFrame({'uniquepid': pids, 'hospitalid': rng.choice(['h1', 'h2', 'h3'], 80),
+                         'age_years': rng.integers(60, 91, 80), 'gender': rng.choice(['Female', 'Male'], 80),
+                         'hospitaldischargestatus': rng.choice(['Alive', 'Expired'], 80, p=[0.7, 0.3])})
+    toks = pd.DataFrame([(p, t) for p in pids[1:] for t in VOCAB if rng.random() < 0.6] + [(pids[1], 'rx:a')],
+                        columns=['uniquepid', 'token'])
+    out = er.replication(str(tmp_path / 'ref'), mimic, set(ids[:120] + 5000), eicu, toks, str(tmp_path / 'rep'),
+                         'cpu', n_boot=20)
+    assert out['eicu_without_tokens'] == '<10' and len(out['e1']['cosine']) == 2
+    assert out['e3']['icu_patients'] == 120 and 'refit' not in out['e3']
+    assert set(out['heterogeneity']) == {'largest_hospitals', 'other_hospitals'}
+    assert out['e4']['patients'] == 79 - sum(1 for p in pids[1:] if not (toks.uniquepid == p).any())
+    assert json.load(open(tmp_path / 'rep' / 'e1' / 'run.json'))['patients'] == out['e4']['patients']

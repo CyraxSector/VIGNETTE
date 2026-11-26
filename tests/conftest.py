@@ -4,6 +4,9 @@ Shared fixtures. Everything here is synthetic: no MIMIC rows, note text or patie
 import os
 import sys
 
+# utils.py fixes the device at import, so set it before any test module imports the model code
+os.environ.setdefault('VIGNETTE_DEVICE', 'cpu')
+
 import pandas as pd
 import pytest
 
