@@ -185,11 +185,19 @@ def auprc_table(comp, keys):
     rows = [['Event rate (random score)'] + [num(boot_row(comp, o, s).get('event_rate')) for o, s in cols],
             ['Age and sex only'] + [num(boot_row(comp, o, s).get('base_auprc')) for o, s in cols]]
     for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'ICD-coded dementia subtype')]:
-        rows.append([title] + [num(boot_row(comp, o, s).get('methods', {}).get(key, {}).get('auprc')) for o, s in cols])
+        cells = []
+        for o, s in cols:
+            b = boot_row(comp, o, s)
+            m = b.get('methods', {}).get(key)
+            cells.append('--' if m is None else
+                         f"{num(m['auprc'])} ({signed(m['auprc'] - b['base_auprc'])}; {interval(m['auprc_gain_ci'])})")
+        rows.append([title] + cells)
     head = ['Representation (with age and sex)'] + [f'{n}: {sn.lower()}' for _, n in outcomes for _, sn in SPLITS]
     return table(head, rows, 'lcccc', 'Area under the precision--recall curve (descriptive).', 'tab:auprc',
-                 'Added after the results were seen (specification change log, 2026-11-09); not part of the comparison '
-                 'rule. The event rate is the AUPRC of a random score. Readmission: hospital survivors.')
+                 'AUPRC on held-out patients: value (gain over age and sex; 95\\% paired bootstrap interval, '
+                 f"{comp['n_boot']} resamples, the same as for the AUROC). Added after the results were seen "
+                 '(specification change log, 2026-11-09); not part of the comparison rule. The event rate is the '
+                 'AUPRC of a random score. Readmission: hospital survivors. -- not estimable.')
 
 
 def coefficients_table(r, labels):
@@ -457,9 +465,18 @@ def calibration_figure(pv, path):
     plt.close(fig)
 
 
-def external_table(rep, ref, labels):
+def external_names(ref_topics, p_topics, labels):
+    # Each reference topic named by its matched primary-model topic (beta cosine on the reference tokens)
+    import duckdb
+    from eicu_replication import topics_beta
+    from topic_harness import match
+    tokens = duckdb.sql(f"SELECT token FROM '{ref_topics}'").df().token.tolist()
+    cols, cos = match(topics_beta(ref_topics), topics_beta(p_topics, tokens))
+    return cols.tolist(), [labels.get(str(c), f'Topic {c}') for c in cols], cos.astype(float).tolist()
+
+
+def external_table(rep, ref, names, name_cos, order):
     # Every list in rep is indexed by reference topic; ref compares the reference with the published model
-    names = [labels.get(str(t), f'Topic {t + 1}') for t in range(len(rep['e1']['cosine']))]
     to_a3 = {r: c for r, c in zip(ref['against_a3_on_shared']['matched_topic'], ref['against_a3_on_shared']['cosine'])}
     het = rep['heterogeneity']
     cosines = [[to_a3[t] for t in range(len(names))], rep['e1']['cosine'], rep['e3']['cosine'],
@@ -468,7 +485,7 @@ def external_table(rep, ref, labels):
     def cos(v):
         return f'\\textbf{{{v:.2f}}}' if v >= 0.7 else f'{v:.2f}'
     rows = []
-    for t in np.argsort(-np.array(rep['e2']['mean_theta_mimic'])):
+    for t in order:
         rows.append([tex(names[t])] + [f'{100 * rep[k][s][t]:.0f}\\%' for k, s in
                                        [('e2', 'mean_theta_mimic'), ('e3', 'mean_theta_icu'),
                                         ('e2', 'mean_theta_eicu_applied')]]
@@ -498,8 +515,9 @@ def external_table(rep, ref, labels):
                  '(95\\% paired bootstrap intervals); models fitted on MIMIC development patients. '
                  f"Expected/observed deaths {e4['calibration_with_topics']['expected_observed']:.2f} with topics "
                  f"(calibration slope {e4['calibration_with_topics']['slope']:.2f}) and "
-                 f"{e4['calibration_age_sex']['expected_observed']:.2f} with age and sex only. Topic labels are "
-                 'provisional descriptions of the top features.')
+                 f"{e4['calibration_age_sex']['expected_observed']:.2f} with age and sex only. Topics are named after "
+                 f'the matched topic of the primary model (P; $\\beta$ cosine {min(name_cos):.2f}--{max(name_cos):.2f} '
+                 'on the shared tokens); their shares differ from those of P because the models differ.')
 
 
 def grid_table(grid):
@@ -582,8 +600,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Write step-4 result tables and the topic figure')
     parser.add_argument('--step4_dir', type=str, required=True,
                         help='holds reports/<key>.json for every row of ROWS, comparison.json and runs/grid/prodlda/')
-    parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}, '
-                        '"external_topics": {"0": "label", ...}}')
+    parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}}')
     parser.add_argument('--eicu_dir', type=str, help='holds replication.json and reference.json of the eICU replication')
     parser.add_argument('--out_dir', type=str, required=True)
     args = parser.parse_args(argv)
@@ -657,7 +674,12 @@ def main(argv=None):
             rep = json.load(f)
         with open(os.path.join(args.eicu_dir, 'reference.json')) as f:
             ref = json.load(f)
-        tables['tab_external.tex'] = external_table(rep, ref, labels.get('external_topics', {}))
+        matched, names, name_cos = external_names(os.path.join(args.eicu_dir, 'reference', 'run', 'topics.parquet'),
+                                         os.path.join(args.step4_dir, 'runs', 'P', 'T4', 'seed0', 'topics.parquet'),
+                                         labels.get('topics', {}))
+        p_order = topic_order(p)
+        order = sorted(range(len(matched)), key=lambda t: p_order.index(matched[t]))
+        tables['tab_external.tex'] = external_table(rep, ref, names, name_cos, order)
     for name, text in tables.items():
         with open(os.path.join(args.out_dir, name), 'w') as f:
             f.write(text)

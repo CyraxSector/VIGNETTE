@@ -56,7 +56,7 @@ def comparison():
                 if k != 'P':
                     methods[k].update({'primary_minus': 0.05 - g, 'primary_minus_ci': [0.04 - g, 0.06 - g]})
                 if outcome != 'death_1y':
-                    methods[k]['auprc'] = 0.2 + g
+                    methods[k].update({'auprc': 0.2 + g, 'auprc_gain_ci': [0.03 + g, 0.07 + g]})
             boot[f'{outcome}/{split}'] = {'base': 0.6, 'methods': methods}
             if outcome != 'death_1y':
                 boot[f'{outcome}/{split}'].update({'event_rate': 0.12, 'base_auprc': 0.15})
@@ -143,7 +143,8 @@ def test_auprc_and_coefficients(written):
     rows = body(written[0]['tab_auprc.tex'])
     assert rows[1] == 'Event rate (random score) & 0.120 & 0.120 & 0.120 & -- \\\\'
     assert rows[2] == 'Age and sex only & 0.150 & 0.150 & 0.150 & -- \\\\'
-    assert rows[3] == 'P: GAT (notes + structured) & 0.250 & 0.250 & 0.250 & -- \\\\'
+    cell = '0.250 (+0.100; +0.080 to +0.120)'
+    assert rows[3] == f'P: GAT (notes + structured) & {cell} & {cell} & {cell} & -- \\\\'
     rows = body(written[0]['tab_coefficients.tex'])
     assert rows[1:] == ['Falls \\& trauma & 1.20 (1.10--1.30) & 0.80 (0.70--0.90) & -- \\\\'], \
         'reference topic left out; a failed model shows --'
@@ -267,13 +268,14 @@ def test_external_table_orders_topics_and_counts_matches():
                   'calibration_age_sex': {'expected_observed': 0.33}},
            'heterogeneity': {'largest_hospitals': het, 'other_hospitals': het}}
     ref = {'vocabulary': 10, 'against_a3_on_shared': {'matched_topic': [1, 0], 'cosine': [0.95, 0.6]}}
-    text = paper_results.external_table(rep, ref, {'1': 'Sepsis_x'})
+    text = paper_results.external_table(rep, ref, ['Falls', 'Sepsis_x'], [0.9, 0.8], [1, 0])
     rows = body(text)
     assert rows[1] == ('Sepsis\\_x & 70\\% & 55\\% & 40\\% & \\textbf{0.95} & 0.50 & \\textbf{0.71} & 0.20 & 0.20 '
                        '& $-$0.10 \\\\')
-    assert rows[2].startswith('Topic 1 & 30\\% & 45\\% & 60\\% & 0.60 & \\textbf{0.90}')
+    assert rows[2].startswith('Falls & 30\\% & 45\\% & 60\\% & 0.60 & \\textbf{0.90}')
     assert rows[3] == 'Topics matched &  &  &  & 1/2 & 1/2 & 2/2 & 1/2 & 1/2 &  \\\\'
     assert 'not accepted' in text and '1,500 patients' in text and 'AUROC 0.70 (0.65--0.75)' in text
+    assert 'cosine 0.80--0.90' in text
 
 
 def test_external_table_is_optional(written):
