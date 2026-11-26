@@ -457,6 +457,51 @@ def calibration_figure(pv, path):
     plt.close(fig)
 
 
+def external_table(rep, ref, labels):
+    # Every list in rep is indexed by reference topic; ref compares the reference with the published model
+    names = [labels.get(str(t), f'Topic {t + 1}') for t in range(len(rep['e1']['cosine']))]
+    to_a3 = {r: c for r, c in zip(ref['against_a3_on_shared']['matched_topic'], ref['against_a3_on_shared']['cosine'])}
+    het = rep['heterogeneity']
+    cosines = [[to_a3[t] for t in range(len(names))], rep['e1']['cosine'], rep['e3']['cosine'],
+               het['largest_hospitals']['cosine'], het['other_hospitals']['cosine']]
+
+    def cos(v):
+        return f'\\textbf{{{v:.2f}}}' if v >= 0.7 else f'{v:.2f}'
+    rows = []
+    for t in np.argsort(-np.array(rep['e2']['mean_theta_mimic'])):
+        rows.append([tex(names[t])] + [f'{100 * rep[k][s][t]:.0f}\\%' for k, s in
+                                       [('e2', 'mean_theta_mimic'), ('e3', 'mean_theta_icu'),
+                                        ('e2', 'mean_theta_eicu_applied')]]
+                    + [cos(c[t]) for c in cosines] + [num(rep['e2']['pearson_applied_rederived'][t], 2)])
+    rows.append(['Topics matched', '', '', ''] + [f'{sum(v >= 0.7 for v in c)}/{len(c)}' for c in cosines] + [''])
+    e4 = rep['e4']
+    head = ['Topic', 'Share: MIMIC', 'MIMIC ICU', 'eICU', 'Reference vs published', 'eICU refit', 'MIMIC ICU refit',
+            'Largest hospitals', 'Other hospitals', 'Applied vs refit ($r$)']
+    return table(head, rows, 'l' + 'c' * 9, 'External replication of the structured-data topics in eICU-CRD.',
+                 'tab:external',
+                 'Reference: the structured-data model (A3, $T=4$) refitted on MIMIC-IV training patients with the '
+                 f"{ref['vocabulary']} tokens that can be derived in both databases. Share: mean topic share from the "
+                 'reference model applied unchanged (MIMIC: all patients; MIMIC ICU: patients with an ICU stay in the '
+                 f"index admission; eICU: {e4['patients']:,} patients, those without any shared token excluded). "
+                 'Cosine columns: matched $\\beta$ cosine with the reference, bold if at least 0.7. Reference vs '
+                 'published: the reference against A3 on the shared tokens. eICU refit: refitted on eICU '
+                 f"({'accepted' if rep['e1']['accepted'] else 'not accepted'}; acceptance needs at least 80\\% of "
+                 f"topics matched). MIMIC ICU refit: refitted on the {rep['e3']['icu_patients']:,} MIMIC ICU patients. "
+                 f"Largest and other hospitals: eICU refitted separately in the "
+                 f"{het['largest_hospitals']['hospitals']} largest hospitals "
+                 f"({het['largest_hospitals']['patients']:,} patients) and the other "
+                 f"{het['other_hospitals']['hospitals']} ({het['other_hospitals']['patients']:,}; descriptive). "
+                 '$r$: Pearson correlation in eICU between the applied topic share and that of the matched eICU-refit '
+                 f"topic. In-hospital death in eICU ({e4['deaths']} deaths; weak evidence, since diagnoses are coded "
+                 f"over the whole stay): AUROC {ci(e4['auroc_with_topics'])} with topic shares and age and sex, "
+                 f"{ci(e4['auroc_age_sex'])} with age and sex only, gain {ci(e4['gain'])} "
+                 '(95\\% paired bootstrap intervals); models fitted on MIMIC development patients. '
+                 f"Expected/observed deaths {e4['calibration_with_topics']['expected_observed']:.2f} with topics "
+                 f"(calibration slope {e4['calibration_with_topics']['slope']:.2f}) and "
+                 f"{e4['calibration_age_sex']['expected_observed']:.2f} with age and sex only. Topic labels are "
+                 'provisional descriptions of the top features.')
+
+
 def grid_table(grid):
     names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections',
              'gat_knowledge': 'E3: GAT, knowledge edges',
@@ -537,7 +582,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Write step-4 result tables and the topic figure')
     parser.add_argument('--step4_dir', type=str, required=True,
                         help='holds reports/<key>.json for every row of ROWS, comparison.json and runs/grid/prodlda/')
-    parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}}')
+    parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}, '
+                        '"external_topics": {"0": "label", ...}}')
+    parser.add_argument('--eicu_dir', type=str, help='holds replication.json and reference.json of the eICU replication')
     parser.add_argument('--out_dir', type=str, required=True)
     args = parser.parse_args(argv)
     reports = {}
@@ -605,6 +652,12 @@ def main(argv=None):
         if 'calibration' in pv['primary']:
             tables['tab_calibration.tex'] = calibration_table(pv)
             calibration_figure(pv, os.path.join(args.out_dir, 'fig_calibration.pdf'))
+    if args.eicu_dir:
+        with open(os.path.join(args.eicu_dir, 'replication.json')) as f:
+            rep = json.load(f)
+        with open(os.path.join(args.eicu_dir, 'reference.json')) as f:
+            ref = json.load(f)
+        tables['tab_external.tex'] = external_table(rep, ref, labels.get('external_topics', {}))
     for name, text in tables.items():
         with open(os.path.join(args.out_dir, name), 'w') as f:
             f.write(text)

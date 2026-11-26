@@ -253,3 +253,28 @@ def test_calibration_table_and_figure(tmp_path):
 def test_prognostic_tables_are_optional(written):
     _, out = written
     assert not (out / 'tab_prognostic.tex').exists(), 'optional'
+
+
+def test_external_table_orders_topics_and_counts_matches():
+    het = {'hospitals': 3, 'patients': 40, 'cosine': [0.75, 0.2]}
+    rep = {'e1': {'cosine': [0.9, 0.5], 'accepted': False},
+           'e2': {'mean_theta_mimic': [0.3, 0.7], 'mean_theta_eicu_applied': [0.6, 0.4],
+                  'pearson_applied_rederived': [0.5, -0.1]},
+           'e3': {'icu_patients': 1200, 'mean_theta_icu': [0.45, 0.55], 'cosine': [0.8, 0.71]},
+           'e4': {'patients': 1500, 'deaths': 200, 'auroc_with_topics': [0.7, 0.65, 0.75],
+                  'auroc_age_sex': [0.55, 0.5, 0.6], 'gain': [0.15, 0.1, 0.2],
+                  'calibration_with_topics': {'expected_observed': 1.05, 'slope': 0.8},
+                  'calibration_age_sex': {'expected_observed': 0.33}},
+           'heterogeneity': {'largest_hospitals': het, 'other_hospitals': het}}
+    ref = {'vocabulary': 10, 'against_a3_on_shared': {'matched_topic': [1, 0], 'cosine': [0.95, 0.6]}}
+    text = paper_results.external_table(rep, ref, {'1': 'Sepsis_x'})
+    rows = body(text)
+    assert rows[1] == ('Sepsis\\_x & 70\\% & 55\\% & 40\\% & \\textbf{0.95} & 0.50 & \\textbf{0.71} & 0.20 & 0.20 '
+                       '& $-$0.10 \\\\')
+    assert rows[2].startswith('Topic 1 & 30\\% & 45\\% & 60\\% & 0.60 & \\textbf{0.90}')
+    assert rows[3] == 'Topics matched &  &  &  & 1/2 & 1/2 & 2/2 & 1/2 & 1/2 &  \\\\'
+    assert 'not accepted' in text and '1,500 patients' in text and 'AUROC 0.70 (0.65--0.75)' in text
+
+
+def test_external_table_is_optional(written):
+    assert not (written[1] / 'tab_external.tex').exists(), 'optional'
