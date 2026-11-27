@@ -50,7 +50,7 @@ def signed(v, d=3):
 
 def table(head, rows, spec, caption, label, note=None):
     # Needs booktabs and adjustbox; wide tables shrink to the text width, narrow ones keep their size
-    out = ['\\begin{table}[ht]', '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
+    out = ['\\begin{table}[htbp]', '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
            '\\begin{adjustbox}{max width=\\linewidth}', f'\\begin{{tabular}}{{{spec}}}', '\\toprule',
            ' & '.join(head) + ' \\\\', '\\midrule']
     out += [' & '.join(r) + ' \\\\' for r in rows]
