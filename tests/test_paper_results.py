@@ -184,7 +184,9 @@ def test_specificity_table_marks_reference_and_modified():
                                         '1': {'interaction': [0.8, 0.7, 0.9], 'modified': True}}},
                                     'readmit_30d': {'error': 'X'}},
          'framing': ['shared presentation phenotype', 'dementia-specific']}
-    rows = [r[:-3].split(' & ') for r in body(paper_results.specificity_table(s, ['A', 'B'], [1, 0], 'c', 'l'))[1:]]
+    text = paper_results.specificity_table(s, ['A', 'B'], [1, 0], 'c', 'l')
+    assert body(text)[0].startswith('Topic & Recurrence: cosine') and 'A1' not in text and 'A3' not in text
+    rows = [r[:-3].split(' & ') for r in body(text)[1:]]
     assert rows[0] == ['B', '0.60 (0.80)', 'no', '1.10 (1.00--1.20)', '0.80 (0.70--0.90)$^{*}$', '--',
                        'dementia-specific']
     assert rows[1][3:6] == ['0.70 (0.60--0.75) depleted', 'reference', 'reference']

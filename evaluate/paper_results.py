@@ -278,13 +278,14 @@ def specificity_table(s, names, order, caption, label):
         rows.append(cells)
     tests = '; '.join(f"{name}: LR {mod[o]['lr_statistic']:.1f}, {mod[o]['df']} df, {p_value(mod[o]['p'])}"
                       for o, name in [('death_1y', '1-year death'), ('readmit_30d', 'readmission')] if 'p' in mod[o])
-    head = ['Topic', 'A1: cosine (ADRD stability)', 'Recurs', 'A2: $\\theta$ ratio (95\\% CI)',
-            'A3: HR ratio, 1-year death', 'A3: OR ratio, readmission', 'Framing']
+    head = ['Topic', 'Recurrence: cosine (ADRD stability)', 'Recurs', 'Enrichment: $\\theta$ ratio (95\\% CI)',
+            'Effect modification: HR ratio, 1-year death', 'Effect modification: OR ratio, readmission', 'Framing']
     return table(head, rows, 'lcccccl', caption, label,
-                 'A1: mean matched cosine of six refits on comparison patients, without dementia-defining tokens '
-                 '(ADRD seed stability in brackets); a topic recurs if the cosine is at least 0.7. A2: mean topic share, '
-                 f"ADRD over matched comparison patients ({enr['pairs']} held-out pairs, 1,000 pair bootstraps); enriched "
-                 'if the interval lies above 1.25, depleted if below 0.8. A3: interaction of topic share (per 10 '
+                 'Recurrence: mean matched cosine of six refits on comparison patients, without dementia-defining '
+                 'tokens (ADRD seed stability in brackets); a topic recurs if the cosine is at least 0.7. Enrichment: '
+                 f"mean topic share, ADRD over matched comparison patients ({enr['pairs']:,} held-out pairs, 1,000 pair "
+                 'bootstraps); enriched if the interval lies above 1.25, depleted if below 0.8. Effect modification: '
+                 'interaction of topic share (per 10 '
                  'percentage points, against the reference topic) with dementia; values below 1 mean a weaker '
                  f'association in dementia. Global likelihood-ratio tests: {tests}. $^{{*}}$ modified: significant global '
                  'test and an interval excluding 1. Framing: the rule fixed in the specification (0.13).')
