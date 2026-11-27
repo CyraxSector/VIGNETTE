@@ -17,6 +17,7 @@ from joblib import Parallel, delayed
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import vstack
 from scipy.stats import chi2, chi2_contingency, fisher_exact, spearmanr
+from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import adjusted_rand_score
 from sklearn.mixture import GaussianMixture
@@ -153,20 +154,22 @@ def token_labels(vocab, groups, maps, hosp):
 # ---------- clustering
 
 class Clusterer:
-    def __init__(self, k, seed=0):
-        self.k, self.seed = k, seed
+    # Gaussian mixture (primary) or k-means (sensitivity analysis) on standardised embeddings
+    def __init__(self, k, seed=0, algo='gmm'):
+        self.k, self.seed, self.algo = k, seed, algo
 
     def fit(self, z):
         self.mu, self.sd = z.mean(0), z.std(0) + 1e-8
         z = (z - self.mu) / self.sd
         self.pca = PCA(MAX_DIM, random_state=self.seed).fit(z) if z.shape[1] > MAX_DIM else None
         z = self.pca.transform(z) if self.pca else z
-        self.gmm = GaussianMixture(self.k, covariance_type='full', n_init=10, random_state=self.seed).fit(z)
+        self.model = (KMeans(self.k, n_init=10, random_state=self.seed) if self.algo == 'kmeans' else
+                      GaussianMixture(self.k, covariance_type='full', n_init=10, random_state=self.seed)).fit(z)
         return self
 
     def predict(self, z):
         z = (z - self.mu) / self.sd
-        return self.gmm.predict(self.pca.transform(z) if self.pca else z)
+        return self.model.predict(self.pca.transform(z) if self.pca else z)
 
 
 class LatentClass:
@@ -205,7 +208,7 @@ class LatentClass:
 
 
 def make_clusterer(algo, k, seed=0):
-    return LatentClass(k, seed) if algo == 'lca' else Clusterer(k, seed)
+    return LatentClass(k, seed) if algo == 'lca' else Clusterer(k, seed, algo)
 
 
 def jaccard_match(ref, other):
@@ -467,8 +470,8 @@ def main():
     home = os.path.expanduser('~/data/mimic')
     parser = argparse.ArgumentParser(description='VIGNETTE evaluation harness')
     parser.add_argument('--method', type=str, required=True, help="parquet with subject_id and z_* or cluster, or 'tokens'")
-    parser.add_argument('--clusterer', type=str, default='gmm', choices=['gmm', 'lca'],
-                        help='gmm on embeddings, or latent class analysis (use with --method tokens)')
+    parser.add_argument('--clusterer', type=str, default='gmm', choices=['gmm', 'kmeans', 'lca'],
+                        help='gmm or kmeans on embeddings, or latent class analysis (use with --method tokens)')
     parser.add_argument('--seed_methods', type=str, nargs='*', default=[], help='same method trained with other seeds')
     parser.add_argument('--out_dir', type=str, default=f'{home}/derived/vignette')
     parser.add_argument('--mimic_dir', type=str, default=f'{home}/mimic-iv/2.2')

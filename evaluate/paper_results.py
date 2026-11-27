@@ -514,6 +514,37 @@ def cluster_table(sec, labels):
                  f"{conf['era_cramers_v']:.2f}, data density $\\eta^2$ {conf['data_density_eta2']:.3f}.")
 
 
+def cluster_sensitivity_table(reports):
+    # reports: [(row name, harness report)], the primary clustering first
+    rows = []
+    for name, r in reports:
+        if 'k' not in r:
+            rows.append([tex(name)] + ['--'] * 8)
+            continue
+        st, seed, rep = r['stability'], r['seed_stability'], r['replication']
+        tem = r['outcomes']['temporal_test']
+        hr = tem['death_1y']['cox_age_sex_adjusted']['hazard_ratio']
+        orr = tem['readmit_30d']['logit_age_sex_adjusted']['odds_ratio']
+        sizes = np.array(r['cluster_sizes']['train'])
+        rows.append([tex(name), str(r['k']), ', '.join(f'{100 * v / sizes.sum():.0f}\\%' for v in sizes),
+                     f"{st['min_jaccard']:.2f}" + ('' if st['accepted'] else '$^{\\times}$'),
+                     f"{seed['mean_ari']:.2f}" + ('' if seed['accepted'] else '$^{\\times}$'),
+                     f"{rep['test']['prediction_strength']:.2f}", f"{rep['temporal_test']['prediction_strength']:.2f}",
+                     '; '.join(ci(v) for v in hr.values()), '; '.join(ci(v) for v in orr.values())])
+    head = ['Analysis', '$K$', 'Cluster shares (train)', 'Bootstrap Jaccard (min)', 'Seed ARI',
+            'Prediction strength: test', 'temporal', 'HR 1-year death (temporal)', 'OR readmission (temporal)']
+    return table(head, rows, 'lcccccccc', 'Sensitivity analyses of the secondary cluster analysis.',
+                 'tab:clusters_sensitivity',
+                 'Each analysis chooses $K$ by its own rule and is evaluated as in Table~\\ref{tab:clusters}. '
+                 '$^{\\times}$ not accepted (bootstrap: all clusters at least 0.6 and median at least 0.75; seed ARI '
+                 'at least 0.6). '
+                 'Hazard and odds ratios against the largest cluster, adjusted for age and sex, temporal-test '
+                 'patients. '
+                 'k-means: the same embedding clustered by k-means. Without goals-of-care and frailty tokens: the six '
+                 'trained models applied unchanged with these tokens removed from the input, then clustered as in the '
+                 'primary analysis.')
+
+
 def external_names(ref_topics, p_topics, labels):
     # Each reference topic named by its matched primary-model topic (beta cosine on the reference tokens)
     import duckdb
@@ -722,7 +753,17 @@ def main(argv=None):
     sec_path = os.path.join(args.step4_dir, 'secondary', 'report_P_T4.json')
     if os.path.exists(sec_path):
         with open(sec_path) as f:
-            tables['tab_clusters.tex'] = cluster_table(json.load(f), labels.get('clusters', {}))
+            primary = json.load(f)
+        tables['tab_clusters.tex'] = cluster_table(primary, labels.get('clusters', {}))
+        sens = [('Primary: Gaussian mixture', primary)]
+        for file, name in [('report_P_T4_kmeans.json', 'k-means'),
+                           ('report_P_T4_no_goc_hfrs.json', 'Without goals-of-care and frailty tokens')]:
+            path = os.path.join(args.step4_dir, 'secondary', file)
+            if os.path.exists(path):
+                with open(path) as f:
+                    sens.append((name, json.load(f)))
+        if len(sens) > 1:
+            tables['tab_clusters_sensitivity.tex'] = cluster_sensitivity_table(sens)
     if args.eicu_dir:
         with open(os.path.join(args.eicu_dir, 'replication.json')) as f:
             rep = json.load(f)

@@ -51,6 +51,16 @@ def test_stability_separates_structure_from_noise():
     assert stability(ntr, nva, 3, ref, n_boot=5, n_jobs=1)['min_jaccard'] < 0.6
 
 
+def test_kmeans_recovers_blobs_and_is_stable():
+    ztr, ytr = blobs(900)
+    zva, yva = blobs(300)
+    from harness import make_clusterer
+    model = make_clusterer('kmeans', 3).fit(ztr)
+    assert type(model.model).__name__ == 'KMeans' and adjusted_rand_score(yva, model.predict(zva)) > 0.95
+    ref = model.predict(zva)
+    assert stability(ztr, zva, 3, ref, n_boot=5, n_jobs=1, algo='kmeans')['min_jaccard'] > 0.95
+
+
 def test_latent_class_recovers_classes():
     p = rng.beta(0.3, 3, (4, 300))
     y = rng.integers(0, 4, 2000)

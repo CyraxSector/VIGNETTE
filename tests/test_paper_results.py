@@ -308,3 +308,19 @@ def test_cluster_table_rows_and_note():
     assert rows[2].startswith('Falls \\& trauma')
     assert '$K=3$: --' in text and 'range 0.00 to 0.65' in text and 'not accepted' in text
     assert 'readmission, temporal test: p < 0.001' in text
+
+
+def test_cluster_sensitivity_table_marks_failures():
+    def report(ari, accepted):
+        out = {'death_1y': {'cox_age_sex_adjusted': {'hazard_ratio': {'1': [0.96, 0.82, 1.12]}}},
+               'readmit_30d': {'logit_age_sex_adjusted': {'odds_ratio': {'1': [0.55, 0.39, 0.77]}}}}
+        return {'k': 2, 'cluster_sizes': {'train': [3, 1]}, 'outcomes': {'temporal_test': out},
+                'stability': {'min_jaccard': 0.93, 'accepted': True},
+                'seed_stability': {'mean_ari': ari, 'accepted': accepted},
+                'replication': {s: {'prediction_strength': 0.8} for s in ['test', 'temporal_test']}}
+    reports = [('Primary', report(0.19, False)), ('k-means', report(0.7, True)), ('Failed', {'error': 'no K'})]
+    rows = body(paper_results.cluster_sensitivity_table(reports))
+    assert rows[1] == ('Primary & 2 & 75\\%, 25\\% & 0.93 & 0.19$^{\\times}$ & 0.80 & 0.80 & 0.96 (0.82--1.12) & '
+                       '0.55 (0.39--0.77) \\\\')
+    assert all(len(r.split(' & ')) == 9 for r in rows) and rows[2].split(' & ')[4] == '0.70'
+    assert rows[3] == 'Failed & ' + ' & '.join(['--'] * 8) + ' \\\\'
