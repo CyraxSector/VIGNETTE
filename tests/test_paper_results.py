@@ -280,3 +280,29 @@ def test_external_table_orders_topics_and_counts_matches():
 
 def test_external_table_is_optional(written):
     assert not (written[1] / 'tab_external.tex').exists(), 'optional'
+
+
+def test_cluster_table_rows_and_note():
+    def outcome(rate1, hr, p):
+        return {'by_cluster': {'0': {'rate': 0.4}, '1': {'rate': rate1}}, 'lr_p': p,
+                'cox_age_sex_adjusted': {'hazard_ratio': {'1': hr}, 'lr_p': p},
+                'logit_age_sex_adjusted': {'odds_ratio': {'1': hr}, 'lr_p': p}}
+    split = {'reference_cluster': 0, 'death_1y': outcome(0.35, [0.9, 0.7, 1.2], 0.5),
+             'readmit_30d': outcome(None, [0.55, 0.39, 0.77], 0.0004)}
+    sec = {'k': 2, 'n_boot': 100,
+           'cluster_sizes': {'train': [300, 100], 'temporal_test': [50, 50]},
+           'stability': {'cluster_jaccard': [0.96, 0.93]},
+           'k_selection': {'2': {'admissible': True, 'min_jaccard': 0.93}, '3': {'admissible': False}},
+           'seed_stability': {'mean_ari': 0.19, 'range': [-0.004, 0.646], 'n_seeds': 6, 'accepted': False},
+           'replication': {s: {'prediction_strength': 0.8, 'profile_spearman': {'0': 0.87, '1': 0.83}}
+                           for s in ['test', 'temporal_test']},
+           'outcomes': {'test': split, 'temporal_test': split},
+           'confounding_dev': {'era_cramers_v': 0.035, 'data_density_eta2': 0.009}}
+    text = paper_results.cluster_table(sec, {'1': 'Falls & trauma'})
+    rows = body(text)
+    assert rows[1].startswith('Cluster 1 & 75\\% & 50\\% & 0.96 & 0.87 & 0.87 & 40.0\\%; reference')
+    assert rows[2].endswith('& 35.0\\%; 0.90 (0.70--1.20) & 35.0\\%; 0.90 (0.70--1.20) & --; 0.55 (0.39--0.77) '
+                            '& --; 0.55 (0.39--0.77) \\\\')
+    assert rows[2].startswith('Falls \\& trauma')
+    assert '$K=3$: --' in text and 'range 0.00 to 0.65' in text and 'not accepted' in text
+    assert 'readmission, temporal test: p < 0.001' in text

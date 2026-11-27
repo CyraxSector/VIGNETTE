@@ -465,6 +465,54 @@ def calibration_figure(pv, path):
     plt.close(fig)
 
 
+def cluster_table(sec, labels):
+    # Secondary analysis for discrete clusters of the primary model's topic shares
+    k = sec['k']
+    sizes = np.array(sec['cluster_sizes']['train'])
+    tem = np.array(sec['cluster_sizes']['temporal_test'])
+    out = {s: sec['outcomes'][s] for s in ['test', 'temporal_test']}
+    ref = out['temporal_test']['reference_cluster']
+    rows = []
+    for c in range(k):
+        cells = [tex(labels.get(str(c), f'Cluster {c + 1}')), f'{100 * sizes[c] / sizes.sum():.0f}\\%',
+                 f'{100 * tem[c] / tem.sum():.0f}\\%', f"{sec['stability']['cluster_jaccard'][c]:.2f}",
+                 f"{sec['replication']['test']['profile_spearman'][str(c)]:.2f}",
+                 f"{sec['replication']['temporal_test']['profile_spearman'][str(c)]:.2f}"]
+        for o, model, key in [('death_1y', 'cox_age_sex_adjusted', 'hazard_ratio'),
+                              ('readmit_30d', 'logit_age_sex_adjusted', 'odds_ratio')]:
+            for s in ['test', 'temporal_test']:
+                r = out[s][o]
+                rate = r['by_cluster'][str(c)]['rate']
+                v = r[model][key].get(str(c))
+                cells.append(('--' if rate is None else f'{100 * rate:.1f}\\%') + '; '
+                             + ('reference' if c == ref else '--' if v is None else ci(v)))
+        rows.append(cells)
+    sel = ', '.join(f"$K={kk}$: {v['min_jaccard']:.2f}" if v['admissible'] else f'$K={kk}$: --'
+                    for kk, v in sec['k_selection'].items())
+    seed, conf = sec['seed_stability'], sec['confounding_dev']
+    tests = '; '.join(f"{name}, {split.lower()}: {p_value(out[s][o][m]['lr_p'])}"
+                      for o, m, name in [('death_1y', 'cox_age_sex_adjusted', '1-year death'),
+                                         ('readmit_30d', 'logit_age_sex_adjusted', 'readmission')]
+                      for s, split in SPLITS)
+    head = ['Cluster', 'Share: train', 'temporal', 'Bootstrap Jaccard', 'Profile $\\rho$: test', 'temporal',
+            '1-year death: test', 'temporal', 'Readmission: test', 'temporal']
+    return table(head, rows, 'l' + 'c' * 9, 'Secondary analysis: clusters of the primary model\'s topic shares '
+                 f'(P, $T=4$; Gaussian mixture, $K={k}$).', 'tab:clusters',
+                 'Gaussian mixture on the centred log-ratio transform of $\\theta$, fitted on training patients. '
+                 f'Choice of $K$ by the minimum bootstrap Jaccard on validation patients ({sel}; -- a cluster below '
+                 f"5\\%). Bootstrap Jaccard: {sec['n_boot']} resamples of training patients (stable if at least 0.75). "
+                 f"Training-seed stability: mean ARI {seed['mean_ari']:.2f} (range {num(seed['range'][0], 2)} to "
+                 f"{num(seed['range'][1], 2)}) over {seed['n_seeds']} seeds; "
+                 f"{'accepted' if seed['accepted'] else 'not accepted'} (needs at least 0.6). Prediction strength of "
+                 f"clusters re-derived on held-out patients: {sec['replication']['test']['prediction_strength']:.2f} "
+                 f"(test) and {sec['replication']['temporal_test']['prediction_strength']:.2f} (temporal). Profile "
+                 '$\\rho$: Spearman correlation of token prevalence with the matched training cluster. Outcome '
+                 'columns: crude rate; hazard ratio (Cox) or odds ratio (logistic; readmission in hospital survivors) '
+                 f'against the larger cluster, adjusted for age and sex, with 95\\% CI. Likelihood-ratio tests of '
+                 f"cluster over age and sex: {tests}. Confounding (development patients): coding era Cram\\'er's V "
+                 f"{conf['era_cramers_v']:.2f}, data density $\\eta^2$ {conf['data_density_eta2']:.3f}.")
+
+
 def external_names(ref_topics, p_topics, labels):
     # Each reference topic named by its matched primary-model topic (beta cosine on the reference tokens)
     import duckdb
@@ -600,7 +648,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Write step-4 result tables and the topic figure')
     parser.add_argument('--step4_dir', type=str, required=True,
                         help='holds reports/<key>.json for every row of ROWS, comparison.json and runs/grid/prodlda/')
-    parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}}')
+    parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}, '
+                        '"clusters": {"0": "label", ...}}')
     parser.add_argument('--eicu_dir', type=str, help='holds replication.json and reference.json of the eICU replication')
     parser.add_argument('--out_dir', type=str, required=True)
     args = parser.parse_args(argv)
@@ -669,6 +718,10 @@ def main(argv=None):
         if 'calibration' in pv['primary']:
             tables['tab_calibration.tex'] = calibration_table(pv)
             calibration_figure(pv, os.path.join(args.out_dir, 'fig_calibration.pdf'))
+    sec_path = os.path.join(args.step4_dir, 'secondary', 'report_P_T4.json')
+    if os.path.exists(sec_path):
+        with open(sec_path) as f:
+            tables['tab_clusters.tex'] = cluster_table(json.load(f), labels.get('clusters', {}))
     if args.eicu_dir:
         with open(os.path.join(args.eicu_dir, 'replication.json')) as f:
             rep = json.load(f)
