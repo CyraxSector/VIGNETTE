@@ -6,11 +6,13 @@ VIGNETTE extends the variationally regularized graph neural network (VGNN) of Zh
 
 ## Aims
 
-- Identify clinically interpretable ADRD subgroups (hypothesized: cardiometabolic/vascular, neuropsychiatric, advanced/frailty, acute delirium, mild/incidental).
-- Combine diagnosis, lab and medication codes with discharge and radiology notes.
-- Validate without manual chart review: cluster stability, temporal replication across `anchor_year_group`, association with outcomes (in-hospital death, 1-year death, 30-day readmission), and concordance with the literature.
+- Describe how hospitalized patients with ADRD present, as a mixture of clinically interpretable topics (presentation phenotypes) learned without labels from each patient's index admission.
+- Combine diagnoses, abnormal laboratory results and drug orders from the first 24 hours with clinical concepts from the admission sections of discharge and radiology notes.
+- Test reproducibility: stability across training seeds, and replication in held-out patients and in later patients (by `anchor_year_group`).
+- Compare with ablations of the model and with LDA, latent class analysis and Gaussian-mixture baselines, and check recovery of hypothesized subgroups (cardiometabolic/vascular, neuropsychiatric, advanced/frailty, acute delirium, mild/incidental).
+- Test prognostic value for 1-year death and 30-day readmission beyond comorbidity and frailty scores, specificity to dementia against matched inpatients without dementia, and replication in another database (eICU-CRD).
 
-Planned model: graph attention over code and note-concept nodes, self-attention over note chunk embeddings, a variational mixture-of-Gaussians prior over patient embeddings, trained with masked reconstruction and cross-modal contrastive objectives.
+Model: a graph attention network over all of an admission's tokens (the complete graph, as in VGNN) encodes them into topic proportions, and the product-of-experts decoder of ProdLDA reconstructs them. Ablations change one component each: a feed-forward encoder, knowledge-based edges, skip connections, structured data or notes only, and a mixture-of-Gaussians prior. Discrete clusters of the topic proportions are a secondary analysis.
 
 ## Setup
 
