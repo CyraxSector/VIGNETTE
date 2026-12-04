@@ -243,7 +243,8 @@ def topics_table(r, labels):
     head = ['Topic', 'Share', 'Stability', 'Repl.\\ test', 'Repl.\\ temporal', 'NPMI', 'HR 1-year death (95\\% CI)',
             '30-day readmission']
     return table(head, rows, 'lccccccc', 'Topics of the primary model (P, $T=4$).', 'tab:topics',
-                 'Topic labels are provisional, pending clinical review. Share: mean topic share in development patients. '
+                 'Topic names: short forms of the names agreed in blinded clinician review. '
+                 'Share: mean topic share in development patients. '
                  'Stability and replication: matched topic cosine. HR: hazard ratio of 1-year death per 10 percentage '
                  'points of topic share in place of the reference topic, adjusted for age and sex (development '
                  'patients). 30-day readmission: Aalen--Johansen cumulative incidence with death as competing risk, '
