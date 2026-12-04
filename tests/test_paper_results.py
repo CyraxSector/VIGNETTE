@@ -324,3 +324,66 @@ def test_cluster_sensitivity_table_marks_failures():
                        '0.55 (0.39--0.77) \\\\')
     assert all(len(r.split(' & ')) == 9 for r in rows) and rows[2].split(' & ')[4] == '0.70'
     assert rows[3] == 'Failed & ' + ' & '.join(['--'] * 8) + ' \\\\'
+
+
+def test_methods_table_rows_and_preference(written):
+    text = written[0]['tab_methods.tex']
+    assert text.startswith('\\begin{table*}') and text.rstrip().endswith('\\end{table*}'), 'two-column float'
+    rows = body(text)
+    assert rows[1] == 'VIGNETTE & 6 & 0.90 (0.85) & 2/2 & 1/2$^{\\times}$ & 1/2 & 0.20 & -- \\\\'
+    by_name = {r.split(' & ')[0]: r for r in rows[2:]}
+    assert by_name['LDA'].endswith('& VIGNETTE \\\\'), 'the primary model preferred over LDA'
+    assert by_name['A3: structured data only'].endswith('& this method \\\\')
+    assert by_name['A2r: knowledge edges, skip connections'].endswith('& post hoc \\\\')
+    assert by_name['A1: feed-forward encoder'].endswith('& neither \\\\')
+    assert by_name['A4: notes only'].split(' & ')[5] == 'n/a'
+
+
+def test_methods_table_without_admissible_t():
+    r = {'t': None, 't_selection': {str(t): {'admissible': False} for t in T_RANGE}}
+    rows = body(paper_results.methods_table({'A5': r}, {'primary': 'P', 'preference': {}}))
+    assert rows[1] == 'A5: mixture-of-Gaussians prior & none & ' + ' & '.join(['--'] * 6) + ' \\\\'
+
+
+def test_prognostic_main_table():
+    comp = comparison()
+    rows = body(paper_results.prognostic_main_table(prognostic_value(), comp))
+    assert rows[2] == 'Age and sex & 0.570 & 0.570 & 0.600 & 0.600 \\\\'
+    assert rows[6] == '+ Comorbidity scores and dementia topics & 0.660 & 0.660 & 0.650 & 0.650 \\\\'
+    assert rows[7] == '+ Coded dementia subtype & 0.560 & 0.560 & 0.560 & 0.560 \\\\', 'primary panel only'
+    cell = '+0.030 (+0.020 to +0.040)'
+    assert rows[8] == f'Scores and dementia topics minus scores & {cell} & {cell} & {cell} & {cell} \\\\'
+    assert rows[9].startswith('Dementia topics minus general topics & $-$0.015')
+    assert rows[10].startswith('\\multicolumn{5}{@{}l}{\\textit{Information available')
+    assert len(rows) == 1 + 9 + 8, 'Q3 is descriptive and stays in the supplementary table'
+    text = paper_results.prognostic_main_table(prognostic_value())
+    assert 'Coded dementia subtype' not in text
+    assert 'primary analysis: topics add: 1-year death, readmission; general better: 1-year death' in text
+
+
+def test_specificity_main_table():
+    s = {'A1_recurrence': {'topic_cosine_mean': [0.9, 0.6]},
+         'A2_enrichment': {'ratio': [[0.7, 0.6, 0.75], [1.4, 1.3, 1.5]], 'flag': ['depleted', 'enriched']},
+         'A3_effect_modification': {'reference_topic': 0,
+                                    'death_1y': {'by_topic': {'1': {'interaction': [0.8, 0.7, 0.9], 'modified': True}}},
+                                    'readmit_30d': {'error': 'X'}},
+         'framing': ['shared presentation phenotype', 'dementia-specific']}
+    first = {**s, 'framing': ['shared presentation phenotype', 'dementia-enriched']}
+    text = paper_results.specificity_main_table(s, ['A', 'B'], [1, 0], first)
+    rows = body(text)
+    assert rows[1] == 'B & 0.60 & 1.40 (1.30--1.50) & yes & -- & dementia-specific & dementia-enriched \\\\'
+    assert rows[2] == 'A & 0.90 & 0.70 (0.60--0.75) & reference & reference & shared presentation phenotype & ' \
+                      'shared presentation phenotype \\\\'
+    assert text.startswith('\\begin{table*}')
+    single = paper_results.specificity_main_table(s, ['A', 'B'], [1, 0])
+    assert single.startswith('\\begin{table}') and 'first-admission' not in body(single)[0]
+
+
+def test_cluster_baselines_table():
+    def rep(med, mn, acc, ps, ps_acc):
+        return {'k': 2, 'stability': {'median_jaccard': med, 'min_jaccard': mn, 'accepted': acc},
+                'replication': {s: {'prediction_strength': ps, 'accepted': ps_acc} for s in ['test', 'temporal_test']}}
+    rows = body(paper_results.cluster_baselines_table([('PCA + GMM (whole-stay drugs)', rep(0.86, 0.85, True, 0.55, False)),
+                                                       ('LCA', rep(0.96, 0.95, True, 0.87, True))]))
+    assert rows[1] == 'PCA + GMM (whole-stay drugs) & 2 & 0.86 (0.85) & 0.55$^{\\times}$ & 0.55$^{\\times}$ \\\\'
+    assert rows[2] == 'LCA & 2 & 0.96 (0.95) & 0.87 & 0.87 \\\\'

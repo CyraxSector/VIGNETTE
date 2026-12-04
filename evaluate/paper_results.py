@@ -28,6 +28,11 @@ POST_HOC = {'A2r'}
 # Configurations with no admissible T: reported in the T-selection table only
 NO_T = {'A5': ('A5: GAT, mixture-of-Gaussians prior', 'notes + structured')}
 SPLITS = [('test', 'Test'), ('temporal_test', 'Temporal test')]
+# Main-text names, as in the Methods section
+MAIN_NAMES = {'P': 'VIGNETTE', 'A1': 'A1: feed-forward encoder', 'A2': 'A2: knowledge edges',
+              'A2r': 'A2r: knowledge edges, skip connections', 'A3': 'A3: structured data only',
+              'A4': 'A4: notes only', 'A5': 'A5: mixture-of-Gaussians prior', 'A6': 'A6: skip connections',
+              'LDA_notes': 'LDA', 'LDA_structured': 'LDA, structured data only'}
 # Token prefix -> figure group; slots 1-3 of the reference categorical palette (light mode)
 GROUPS = {'phe': 'Diagnoses and care codes', 'hfrs': 'Diagnoses and care codes', 'goc': 'Diagnoses and care codes',
           'dx': 'Diagnoses and care codes', 'lab': 'Labs and drugs', 'rx': 'Labs and drugs', 'note': 'Note concepts'}
@@ -48,16 +53,18 @@ def signed(v, d=3):
     return '--' if v is None else f'{round(v, d) + 0.0:+.{d}f}'.replace('-', '$-$')
 
 
-def table(head, rows, spec, caption, label, note=None):
-    # Needs booktabs and adjustbox; wide tables shrink to the text width, narrow ones keep their size
-    out = ['\\begin{table}[htbp]', '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
+def table(head, rows, spec, caption, label, note=None, wide=False):
+    # Needs booktabs and adjustbox; wide tables shrink to the text width, narrow ones keep their size.
+    # wide: a float across both columns of a two-column page
+    env = 'table*' if wide else 'table'
+    out = [f'\\begin{{{env}}}[htbp]', '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
            '\\begin{adjustbox}{max width=\\linewidth}', f'\\begin{{tabular}}{{{spec}}}', '\\toprule',
            ' & '.join(head) + ' \\\\', '\\midrule']
     out += [' & '.join(r) + ' \\\\' for r in rows]
     out += ['\\bottomrule', '\\end{tabular}', '\\end{adjustbox}']
     if note:
         out += ['\\par\\smallskip', f'\\parbox{{\\linewidth}}{{\\footnotesize {note}}}']
-    return '\n'.join(out + ['\\end{table}', ''])
+    return '\n'.join(out + [f'\\end{{{env}}}', ''])
 
 
 def row_name(key):
@@ -127,6 +134,64 @@ def robustness_table(reports):
                  'pre-specified marker hypotheses recovered (n/a: no marker in the vocabulary). NPMI: mean over topics '
                  'of the top-10 features on validation patients. Era, Density: topics flagged for coding era '
                  '($\\eta^2 \\geq 0.06$) or for documentation density ($|\\rho| \\geq 0.5$ with the number of features).')
+
+
+def methods_table(reports, comp):
+    # Main-text Table 1: choice of T, reproducibility, coherence and the preference rule for every topic model
+    primary, pref = comp['primary'], comp['preference']
+    rows = []
+    for key, r in reports.items():
+        name = tex(MAIN_NAMES.get(key, key))
+        if not r.get('t') or 'stability' not in r:
+            rows.append([name, 'none'] + ['--'] * 6)
+            continue
+        st = r['stability']
+        cells = [name, str(r['t']), f"{num(st['mean_stability'], 2)} ({min(st['topic_cosine']):.2f})"
+                 + ('' if st['accepted'] else '$^{\\times}$')]
+        for s, _ in SPLITS:
+            cos = r['replication'][s]['topic_cosine']
+            cells.append(f'{sum(c >= 0.7 for c in cos)}/{len(cos)}'
+                         + ('' if r['replication'][s]['accepted'] else '$^{\\times}$'))
+        used = [h['recovered'] for h in r['coherence']['hypotheses'].values() if h['recovered'] is not None]
+        cells.append(f'{sum(used)}/{len(used)}' if used else 'n/a')
+        cells.append(num(np.mean([v['npmi_top10'] for v in r['coherence']['topics'].values()]), 2))
+        if key == primary:
+            cells.append('--')
+        elif key in POST_HOC:
+            cells.append('post hoc')
+        elif pref.get(f'{primary} over {key}', {}).get('preferred'):
+            cells.append(tex(MAIN_NAMES[primary]))
+        elif pref.get(f'{key} over {primary}', {}).get('preferred'):
+            cells.append('this method')
+        else:
+            cells.append('neither')
+        rows.append(cells)
+    head = ['Method', '$T$', 'Stability (min)', 'Replication: test', 'temporal', 'Subgroups', 'NPMI',
+            f'Preferred against {tex(MAIN_NAMES[primary])}']
+    return table(head, rows, 'lccccccl', 'Reproducibility and comparison of the topic models.', 'tab:methods',
+                 'Stability: mean (minimum) matched topic cosine across training seeds (LDA: bootstrap refits); '
+                 'replication: topics of the model refitted on the held-out set alone matched at cosine $\\geq 0.7$. '
+                 '$^{\\times}$ acceptance criterion not met. Subgroups: hypothesised subgroups recovered from marker '
+                 'tokens (n/a: no marker in the vocabulary). NPMI: mean over topics. Preferred: the pre-specified rule; '
+                 'post hoc analyses are outside it. $T$ none: no admissible number of topics. Discrimination '
+                 'differences and the clustering baselines are in the Supplementary Material.', wide=True)
+
+
+def cluster_baselines_table(baselines):
+    # baselines: [(row name, harness report of a clustering baseline)]
+    rows = []
+    for name, r in baselines:
+        st, rep = r['stability'], r['replication']
+        rows.append([tex(name), str(r['k']),
+                     f"{st['median_jaccard']:.2f} ({st['min_jaccard']:.2f})" + ('' if st['accepted'] else '$^{\\times}$')]
+                    + [f"{rep[s]['prediction_strength']:.2f}" + ('' if rep[s]['accepted'] else '$^{\\times}$')
+                       for s, _ in SPLITS])
+    head = ['Baseline (input)', '$K$', 'Bootstrap Jaccard: median (min)', 'Prediction strength: test', 'temporal']
+    return table(head, rows, 'lcccc', 'Clustering baselines.', 'tab:cluster_baselines',
+                 '$K$ chosen by the minimum bootstrap Jaccard on validation patients (resamples of training '
+                 'patients); accepted if every cluster reaches 0.6 and the median 0.75. Prediction strength of clusters '
+                 'refitted on the held-out set alone; accepted from 0.6. $^{\\times}$ not accepted. The inputs differ '
+                 'from that of VIGNETTE (see Methods).')
 
 
 def interval(lo_hi, d=3):
@@ -292,6 +357,35 @@ def specificity_table(s, names, order, caption, label):
                  'test and an interval excluding 1. Framing: the rule fixed in the specification (0.13).')
 
 
+def specificity_main_table(s, names, order, s_first=None):
+    # Main-text Table 3: the three criteria per topic and the resulting label, with the original matching rule
+    rec, enr, mod = s['A1_recurrence'], s['A2_enrichment'], s['A3_effect_modification']
+    rows = []
+    for t in order:
+        cells = [names[t], f"{rec['topic_cosine_mean'][t]:.2f}", ci(enr['ratio'][t])]
+        for o in ['death_1y', 'readmit_30d']:
+            if t == mod['reference_topic']:
+                cells.append('reference')
+            elif 'by_topic' not in mod[o]:
+                cells.append('--')
+            else:
+                cells.append('yes' if mod[o]['by_topic'][str(t)]['modified'] else 'no')
+        cells.append(s['framing'][t])
+        if s_first:
+            cells.append(s_first['framing'][t])
+        rows.append(cells)
+    head = ['Topic', 'Recurrence cosine', 'Enrichment ratio (95\\% CI)', 'Modified: 1-year death', 'readmission',
+            'Label'] + (['Label, first-admission matching'] if s_first else [])
+    return table(head, rows, 'lccccl' + ('l' if s_first else ''), 'Dementia specificity of the topics.',
+                 'tab:specificity_main',
+                 'Recurrence: mean matched cosine of six refits on comparison patients without dementia (does not recur '
+                 'below 0.7). Enrichment: mean topic share, patients with dementia over matched comparison patients in '
+                 'held-out pairs (enriched above 1.25). Modified: significant global interaction test and an interval '
+                 'excluding 1. Label: the pre-specified rule. First-admission matching: comparison patients indexed '
+                 'at their first eligible admission, as originally specified. Full results in the Supplementary '
+                 'Material.', wide=bool(s_first))
+
+
 def t8_names(step4_dir, labels):
     # Each T=8 topic named by its closest T=4 topic (beta cosine without dementia-defining tokens)
     from specificity import beta
@@ -373,28 +467,64 @@ def prognostic_table(pv):
                  'admissions in the 2 years before (with an indicator for any such admission).')
 
 
+def pv_verdicts(a):
+    q1 = ', '.join(OUTCOME_NAMES[o] for o in a['answers']['Q1']['MCP_better_on']) or 'none'
+    p, g = a['answers']['Q2']['MP_better_on'], a['answers']['Q2']['MG_better_on']
+    q2 = (f"dementia better: {', '.join(OUTCOME_NAMES[o] for o in p)}" if p and not g else
+          f"general better: {', '.join(OUTCOME_NAMES[o] for o in g)}" if g and not p else 'no consistent difference')
+    return {'Q1': f'topics add: {q1}', 'Q2': q2}
+
+
+def pv_differences(a, questions):
+    rows = []
+    for q, other, name in questions:
+        cells = []
+        for o, _, _ in PV_MAIN:
+            for s, _ in SPLITS:
+                m = a['bootstrap'][q].get(f'{o}/{s}', {}).get('methods', {}).get(other)
+                cells.append('--' if m is None else f"{signed(m['primary_minus'])} ({interval(m['primary_minus_ci'])})")
+        rows.append([name] + cells)
+    return rows
+
+
+def prognostic_main_table(pv, comp=None):
+    # Main-text Table 2: discrimination of each model and the two pre-specified comparisons, per analysis
+    rows, verdicts = [], []
+    for key, title in PV_PANELS:
+        a, models = pv[key], pv[key]['models']
+        rows.append(panel(title, 5))
+        rows.append(['Age and sex'] + [num(models['MP'][o][s][base]) for o, base, _ in PV_MAIN for s, _ in SPLITS])
+        rows += [[f'+ {name}'] + [num(models[m][o][s][full]) for o, _, full in PV_MAIN for s, _ in SPLITS]
+                 for m, name in PV_MODELS]
+        if key == 'primary' and comp:
+            cells = []
+            for o, _, _ in PV_MAIN:
+                for s, _ in SPLITS:
+                    m = boot_row(comp, o, s).get('methods', {}).get(ICD)
+                    cells.append(num(None if m is None else m['value']))
+            rows.append(['+ Coded dementia subtype'] + cells)
+        rows += pv_differences(a, PV_QUESTIONS[:2])
+        v = pv_verdicts(a)
+        verdicts.append(f"{title.split(' (')[0].lower()}: {v['Q1']}; {v['Q2']}")
+    head = ['Model', '1-year death: test', 'temporal', 'Readmission: test', 'temporal']
+    return table(head, rows, 'lcccc', 'Prognostic value of the topics.', 'tab:prognostic_main',
+                 'C-index (1-year death) and AUROC (30-day readmission, hospital survivors) on held-out patients; '
+                 'models fitted on development patients. Differences with 95\\% paired bootstrap intervals '
+                 f"({pv['n_boot']} resamples); a model is better if the interval lies above 0 on at least one held-out "
+                 'set and below 0 on none. Dementia topics: VIGNETTE; general topics: the same configuration refitted '
+                 'on matched patients without dementia; scores: Charlson (without dementia), Elixhauser and the '
+                 'Hospital Frailty Risk Score (without dementia categories). At admission: diagnosis tokens removed '
+                 'without refitting, and scores from admissions in the prior two years. Conclusions, '
+                 f"{'; '.join(verdicts)}.")
+
+
 def prognostic_compare_table(pv):
     rows = []
     for key, title in PV_PANELS:
         a = pv[key]
         rows.append(panel(title, 6))
-        for q, other, name in PV_QUESTIONS:
-            cells = []
-            for o, _, _ in PV_MAIN:
-                for s, _ in SPLITS:
-                    m = a['bootstrap'][q].get(f'{o}/{s}', {}).get('methods', {}).get(other)
-                    cells.append('--' if m is None else f"{signed(m['primary_minus'])} ({interval(m['primary_minus_ci'])})")
-            if q == 'Q1':
-                verdict = ', '.join(OUTCOME_NAMES[o] for o in a['answers']['Q1']['MCP_better_on']) or 'none'
-                verdict = f'topics add: {verdict}'
-            elif q == 'Q2':
-                p, g = a['answers']['Q2']['MP_better_on'], a['answers']['Q2']['MG_better_on']
-                verdict = (f"dementia better: {', '.join(OUTCOME_NAMES[o] for o in p)}" if p and not g else
-                           f"general better: {', '.join(OUTCOME_NAMES[o] for o in g)}" if g and not p else
-                           'no consistent difference')
-            else:
-                verdict = '--'
-            rows.append([name] + cells + [verdict])
+        for (q, _, _), cells in zip(PV_QUESTIONS, pv_differences(a, PV_QUESTIONS)):
+            rows.append(cells + [pv_verdicts(a).get(q, '--')])
     head = ['Difference', '1-year death: test', 'temporal', 'Readmission: test', 'temporal', 'Conclusion']
     return table(head, rows, 'lccccl', 'Paired comparisons of prognostic value.', 'tab:prognostic_compare',
                  f"Difference in C-index or AUROC with 95\\% paired bootstrap interval ({pv['n_boot']} resamples). "
@@ -684,6 +814,8 @@ def main(argv=None):
     parser.add_argument('--labels', type=str, help='JSON: {"topics": {"0": "label", ...}, "tokens": {token: label}, '
                         '"clusters": {"0": "label", ...}}')
     parser.add_argument('--eicu_dir', type=str, help='holds replication.json and reference.json of the eICU replication')
+    parser.add_argument('--baseline', action='append', default=[],
+                        help='NAME=report.json of a clustering baseline (harness report); repeatable')
     parser.add_argument('--out_dir', type=str, required=True)
     args = parser.parse_args(argv)
     reports = {}
@@ -720,7 +852,15 @@ def main(argv=None):
         'tab_coefficients.tex': coefficients_table(p, labels.get('topics', {})),
         'tab_topics.tex': topics_table(p, labels.get('topics', {})),
         'tab_grid.tex': grid_table(grid),
+        'tab_methods.tex': methods_table({**reports, **no_t}, comp),
     }
+    if args.baseline:
+        baselines = []
+        for item in args.baseline:
+            name, path = item.split('=', 1)
+            with open(path) as f:
+                baselines.append((name, json.load(f)))
+        tables['tab_cluster_baselines.tex'] = cluster_baselines_table(baselines)
     spec_path = os.path.join(args.step4_dir, 'specificity_T4.json')
     if os.path.exists(spec_path):
         topics = labels.get('topics', {})
@@ -731,6 +871,12 @@ def main(argv=None):
         tables['tab_specificity.tex'] = specificity_table(
             s4, names, order, 'Dementia specificity of the primary model (P, $T=4$; comparison matched on prior '
             'admission status).', 'tab:specificity')
+        first_path = os.path.join(args.step4_dir, 'specificity_T4_first.json')
+        s_first = None
+        if os.path.exists(first_path):
+            with open(first_path) as f:
+                s_first = json.load(f)
+        tables['tab_specificity_main.tex'] = specificity_main_table(s4, names, order, s_first)
         tables['tab_persistence.tex'] = persistence_table(s4['B_persistence'], names, order)
         tables['tab_characteristics.tex'] = characteristics_table(s4['C_characteristics'], names, order)
         for file, caption, label, t8 in [
@@ -738,7 +884,10 @@ def main(argv=None):
                  'eligible admission (P, $T=4$).', 'tab:specificity_first', False),
                 ('specificity_T8.json', 'Sensitivity analysis: P at $T=8$. Topics are named by their closest $T=4$ '
                  'topic ($\\beta$ cosine).', 'tab:specificity_t8', True)]:
-            with open(os.path.join(args.step4_dir, file)) as f:
+            path = os.path.join(args.step4_dir, file)
+            if not os.path.exists(path):
+                continue
+            with open(path) as f:
                 s = json.load(f)
             n, o = t8_names(args.step4_dir, topics) if t8 else (names, order)
             tables[f"tab_{file[:-5]}.tex"] = specificity_table(s, n, o, caption, label)
@@ -748,6 +897,7 @@ def main(argv=None):
             pv = json.load(f)
         tables['tab_prognostic.tex'] = prognostic_table(pv)
         tables['tab_prognostic_compare.tex'] = prognostic_compare_table(pv)
+        tables['tab_prognostic_main.tex'] = prognostic_main_table(pv, comp)
         if 'calibration' in pv['primary']:
             tables['tab_calibration.tex'] = calibration_table(pv)
             calibration_figure(pv, os.path.join(args.out_dir, 'fig_calibration.pdf'))
