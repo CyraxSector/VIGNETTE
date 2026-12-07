@@ -358,7 +358,9 @@ def test_prognostic_main_table():
     assert len(rows) == 1 + 9 + 8, 'Q3 is descriptive and stays in the supplementary table'
     text = paper_results.prognostic_main_table(prognostic_value())
     assert 'Coded dementia subtype' not in text
-    assert 'primary analysis: topics add: 1-year death, readmission; general better: 1-year death' in text
+    assert ('Primary analysis: the topics add to the scores for 1-year death and readmission; general topics are '
+            'better than dementia topics for 1-year death.') in text
+    assert '(1,000 resamples)' in text
 
 
 def test_specificity_main_table():
@@ -387,3 +389,14 @@ def test_cluster_baselines_table():
                                                        ('LCA', rep(0.96, 0.95, True, 0.87, True))]))
     assert rows[1] == 'PCA + GMM (whole-stay drugs) & 2 & 0.86 (0.85) & 0.55$^{\\times}$ & 0.55$^{\\times}$ \\\\'
     assert rows[2] == 'LCA & 2 & 0.96 (0.95) & 0.87 & 0.87 \\\\'
+
+
+def test_main_tables_use_the_oup_form(written):
+    text = written[0]['tab_methods.tex']
+    assert '\\begin{tabular*}{\\textwidth}{@{\\extracolsep{\\fill}}lccccccl@{\\extracolsep{\\fill}}}' in text
+    assert '\\caption{Reproducibility and comparison of the topic models.\\label{tab:methods}}%' in text
+    assert '\\botrule' in text and '\\bottomrule' not in text and 'adjustbox' not in text
+    assert '\\begin{tablenotes}%\n\\item Stability:' in text
+    text = paper_results.prognostic_main_table(prognostic_value())
+    assert text.startswith('\\begin{table*}[t]') and '\\botrule' in text
+    assert '\\bottomrule' in written[0]['tab_robustness.tex'], 'supplementary tables keep the booktabs form'

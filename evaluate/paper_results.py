@@ -11,6 +11,10 @@ import numpy as np
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt  # noqa: E402
 
+# Arial (or the nearest sans-serif available), embedded as TrueType rather than Type 3, as journals ask
+plt.rcParams.update({'font.family': 'sans-serif', 'font.sans-serif': ['Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans'],
+                     'pdf.fonttype': 42, 'ps.fonttype': 42})
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'cohort'))
 from build_cohort import LAB_BINS  # noqa: E402
 from compare_methods import ICD  # noqa: E402
@@ -53,10 +57,20 @@ def signed(v, d=3):
     return '--' if v is None else f'{round(v, d) + 0.0:+.{d}f}'.replace('-', '$-$')
 
 
-def table(head, rows, spec, caption, label, note=None, wide=False):
-    # Needs booktabs and adjustbox; wide tables shrink to the text width, narrow ones keep their size.
-    # wide: a float across both columns of a two-column page
+def table(head, rows, spec, caption, label, note=None, wide=False, oup=False):
+    # wide: a float across both columns of a two-column page. oup: the OUP template's form (tabular* at full width,
+    # \botrule, tablenotes, no scaling), for main-text tables; otherwise booktabs and adjustbox, for the supplement
     env = 'table*' if wide else 'table'
+    if oup:
+        width = '\\textwidth' if wide else '\\columnwidth'
+        out = [f"\\begin{{{env}}}[{'t' if wide else '!t'}]", f'\\caption{{{caption}\\label{{{label}}}}}%', '\\tabcolsep=0pt%',
+               f'\\begin{{tabular*}}{{{width}}}{{@{{\\extracolsep{{\\fill}}}}{spec}@{{\\extracolsep{{\\fill}}}}}}', '\\toprule',
+               ' & '.join(head) + ' \\\\', '\\midrule']
+        out += [' & '.join(r) + ' \\\\' for r in rows]
+        out += ['\\botrule', '\\end{tabular*}']
+        if note:
+            out += ['\\begin{tablenotes}%', f'\\item {note}', '\\end{tablenotes}']
+        return '\n'.join(out + [f'\\end{{{env}}}', ''])
     out = [f'\\begin{{{env}}}[htbp]', '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
            '\\begin{adjustbox}{max width=\\linewidth}', f'\\begin{{tabular}}{{{spec}}}', '\\toprule',
            ' & '.join(head) + ' \\\\', '\\midrule']
@@ -174,7 +188,7 @@ def methods_table(reports, comp):
                  '$^{\\times}$ acceptance criterion not met. Subgroups: hypothesised subgroups recovered from marker '
                  'tokens (n/a: no marker in the vocabulary). NPMI: mean over topics. Preferred: the pre-specified rule; '
                  'post hoc analyses are outside it. $T$ none: no admissible number of topics. Discrimination '
-                 'differences and the clustering baselines are in the Supplementary Material.', wide=True)
+                 'differences and the clustering baselines are in the Supplementary Material.', wide=True, oup=True)
 
 
 def cluster_baselines_table(baselines):
@@ -383,7 +397,7 @@ def specificity_main_table(s, names, order, s_first=None):
                  'held-out pairs (enriched above 1.25). Modified: significant global interaction test and an interval '
                  'excluding 1. Label: the pre-specified rule. First-admission matching: comparison patients indexed '
                  'at their first eligible admission, as originally specified. Full results in the Supplementary '
-                 'Material.', wide=bool(s_first))
+                 'Material.', wide=bool(s_first), oup=True)
 
 
 def t8_names(step4_dir, labels):
@@ -475,6 +489,18 @@ def pv_verdicts(a):
     return {'Q1': f'topics add: {q1}', 'Q2': q2}
 
 
+def pv_sentence(a):
+    # The pre-specified conclusions in words, for a table note
+    join = lambda os_: ' and '.join(OUTCOME_NAMES[o] for o in os_)
+    q1 = a['answers']['Q1']['MCP_better_on']
+    p, g = a['answers']['Q2']['MP_better_on'], a['answers']['Q2']['MG_better_on']
+    s1 = f'the topics add to the scores for {join(q1)}' if q1 else 'the topics do not add to the scores'
+    s2 = (f'dementia topics are better than general topics for {join(p)}' if p and not g else
+          f'general topics are better than dementia topics for {join(g)}' if g and not p else
+          'no consistent difference between dementia and general topics')
+    return f'{s1}; {s2}'
+
+
 def pv_differences(a, questions):
     rows = []
     for q, other, name in questions:
@@ -504,18 +530,17 @@ def prognostic_main_table(pv, comp=None):
                     cells.append(num(None if m is None else m['value']))
             rows.append(['+ Coded dementia subtype'] + cells)
         rows += pv_differences(a, PV_QUESTIONS[:2])
-        v = pv_verdicts(a)
-        verdicts.append(f"{title.split(' (')[0].lower()}: {v['Q1']}; {v['Q2']}")
+        verdicts.append(f"{title.split(' (')[0]}: {pv_sentence(a)}.")
     head = ['Model', '1-year death: test', 'temporal', 'Readmission: test', 'temporal']
     return table(head, rows, 'lcccc', 'Prognostic value of the topics.', 'tab:prognostic_main',
                  'C-index (1-year death) and AUROC (30-day readmission, hospital survivors) on held-out patients; '
                  'models fitted on development patients. Differences with 95\\% paired bootstrap intervals '
-                 f"({pv['n_boot']} resamples); a model is better if the interval lies above 0 on at least one held-out "
+                 f"({pv['n_boot']:,} resamples); a model is better if the interval lies above 0 on at least one held-out "
                  'set and below 0 on none. Dementia topics: VIGNETTE; general topics: the same configuration refitted '
                  'on matched patients without dementia; scores: Charlson (without dementia), Elixhauser and the '
                  'Hospital Frailty Risk Score (without dementia categories). At admission: diagnosis tokens removed '
-                 'without refitting, and scores from admissions in the prior two years. Conclusions, '
-                 f"{'; '.join(verdicts)}.")
+                 'without refitting, and scores from admissions in the prior two years. Conclusions by the '
+                 f"pre-specified rule. {' '.join(verdicts)}", wide=True, oup=True)
 
 
 def prognostic_compare_table(pv):
@@ -766,9 +791,10 @@ def pretty(token, label, overrides, width=36):
     return label if len(label) <= width else label[:width - 1].rstrip(' ,') + '…'
 
 
-def topic_figure(r, labels, overrides, path, n=10):
+def topic_figure(r, labels, overrides, path, n=15):
+    # n: features per topic, the 15 the clinicians reviewed
     order = topic_order(r)
-    fig, axes = plt.subplots(2, 2, figsize=(7.2, 7.6))
+    fig, axes = plt.subplots(2, 2, figsize=(178 / 25.4, 1.6 + 0.26 * n))
     lifts = [tok['lift'] for t in order for tok in r['coherence']['topics'][str(t)]['tokens'][:n]]
     lo, hi = 1, max(lifts) * 1.3
     for ax, t in zip(axes.ravel(), order):
@@ -776,11 +802,11 @@ def topic_figure(r, labels, overrides, path, n=10):
         toks = sorted(r['coherence']['topics'][str(t)]['tokens'][:n], key=lambda tok: tok['lift'])
         y = np.arange(len(toks))
         colors = [COLORS[GROUPS[tok['token'].split(':')[0]]] for tok in toks]
-        ax.barh(y, [tok['lift'] - lo for tok in toks], left=lo, height=0.62, color=colors, edgecolor='white', linewidth=1)
-        ax.set_yticks(y, [pretty(tok['token'], tok['label'], overrides) for tok in toks], fontsize=7, color=INK)
+        ax.barh(y, [tok['lift'] - lo for tok in toks], left=lo, height=0.7, color=colors, edgecolor='white', linewidth=0.8)
+        ax.set_yticks(y, [pretty(tok['token'], tok['label'], overrides) for tok in toks], fontsize=6.5, color=INK)
         ax.set_xscale('log')
         ax.set_xlim(lo, hi)
-        ax.set_xticks([1, 2, 5, 10, 20], ['1', '2', '5', '10', '20'], fontsize=7, color=MUTED)
+        ax.set_xticks([1, 2, 5, 10, 20], ['1', '2', '5', '10', '20'], fontsize=6.5, color=MUTED)
         ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
         ax.tick_params(axis='y', length=0)
         ax.tick_params(axis='x', colors=MUTED, length=3)
@@ -790,11 +816,11 @@ def topic_figure(r, labels, overrides, path, n=10):
             ax.spines[side].set_visible(False)
         ax.spines['bottom'].set_color(GRID)
         # Placeholder that reserves the title's space; the title is drawn after layout (below)
-        ax.set_title(' ', fontsize=8.5)
-    fig.supxlabel('Lift: probability in the topic / overall frequency (log scale)', fontsize=7.5, color=MUTED)
+        ax.set_title(' ', fontsize=7.5)
+    fig.supxlabel('Lift: probability in the topic / overall frequency (log scale)', fontsize=7, color=MUTED)
     handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in COLORS.values()]
-    fig.legend(handles, list(COLORS), loc='upper center', ncol=3, frameon=False, fontsize=7.5)
-    fig.tight_layout(rect=(0, 0, 1, 0.965))
+    fig.legend(handles, list(COLORS), loc='upper center', ncol=3, frameon=False, fontsize=7)
+    fig.tight_layout(rect=(0, 0, 1, 0.95), h_pad=1.2)
     # Titles start at the left edge of the feature labels, so long titles fit within the figure
     renderer = fig.canvas.get_renderer()
     to_fig = fig.transFigure.inverted()
@@ -802,7 +828,7 @@ def topic_figure(r, labels, overrides, path, n=10):
         left = min(lab.get_window_extent(renderer).x0 for lab in ax.get_yticklabels())
         x, y = to_fig.transform((left, ax.get_window_extent(renderer).y1))
         fig.text(x, y + 0.012, f"{labels.get(str(t), f'Topic {t}')} ({100 * r['mean_theta_dev'][t]:.0f}%)",
-                 fontsize=8.5, color=INK, fontweight='bold', va='bottom')
+                 fontsize=7.5, color=INK, fontweight='bold', va='bottom')
     fig.savefig(path)
     plt.close(fig)
 
