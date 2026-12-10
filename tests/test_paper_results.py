@@ -28,8 +28,10 @@ def report(t=6, stab=0.9, rep_cos=((0.9, 0.8), (0.75, 0.6)), shares=(0.3, 0.7), 
                         for s, c in zip(['test', 'temporal_test'], rep_cos)},
         'coherence': {'topics': {'0': {'npmi_top10': 0.1, 'tokens': tokens}, '1': {'npmi_top10': 0.3, 'tokens': tokens}},
                       'hypotheses': hyp},
-        'confounding_dev': {'0': {'era_flag': 'report', 'density_flag': False},
-                            '1': {'era_flag': 'none', 'density_flag': True}},
+        'confounding_dev': {'0': {'era_eta2': 0.08, 'era_flag': 'report', 'radiology_eta2': 0.15,
+                                  'density_spearman': 0.1, 'density_flag': False},
+                            '1': {'era_eta2': 0.01, 'era_flag': 'none', 'radiology_eta2': 0.01,
+                                  'density_spearman': -0.6, 'density_flag': True}},
         'mean_theta_dev': list(shares),
         'outcomes': {'death_1y': {**out('c'), 'hazard_ratio_dev': {'topic_0': [1.2, 1.1, 1.3]}},
                      'readmit_30d': {**out('auroc'), 'odds_ratio_dev': {'topic_0': [0.8, 0.7, 0.9]}},
@@ -93,7 +95,7 @@ def body(text):
 
 def test_t_selection_marks_chosen_and_inadmissible(written):
     rows = body(written[0]['tab_tselect.tex'])
-    assert rows[1] == 'P: GAT (notes + structured) & 0.540 & \\textbf{0.900} (0.071) & -- & -- & -- & -- & -- & 0.880 \\\\', \
+    assert rows[1] == 'VIGNETTE & 0.540 & \\textbf{0.900} (0.071) & -- & -- & -- & -- & -- & 0.880 \\\\', \
         'columns follow T_RANGE; chosen T bold with SD over topics; inadmissible T as --; cut-off last'
     assert len(rows) == 1 + len(ROWS)
 
@@ -111,16 +113,15 @@ def test_t_selection_marks_most_stable_when_not_chosen():
 def test_robustness_counts(written):
     rows = body(written[0]['tab_robustness.tex'])
     p = rows[1].split(' & ')
-    # Stability (min), accepted, replication k/n (min cosine) with a mark when not accepted, markers, NPMI, flags
-    assert p[1:] == ['0.900 (0.85)', 'yes', '2/2 (0.80)', '1/2 (0.60)$^{\\times}$', '1/2', '0.20', '1', '1 \\\\']
-    a4 = rows[1 + list(ROWS).index('A4')].split(' & ')
-    assert a4[5] == 'n/a', 'no marker in the vocabulary is not applicable, not 0/0'
+    # What Table 1 lacks: replication cosines in ascending order, then flagged topics with the largest value
+    assert p[0] == 'VIGNETTE' and p[1:3] == ['0.80, 0.90', '0.60, 0.75']
+    assert p[3:] == ['1; max 0.080', '1 (1 strong); max 0.150', '1; max 0.60 \\\\']
 
 
 def test_outcomes_rows(written):
     rows = body(written[0]['tab_death.tex'])
     assert rows[1] == 'Age and sex only & 0.600 & 0.600 \\\\'
-    assert rows[2] == 'P: GAT (notes + structured) & 0.650 (+0.050; +0.030 to +0.070) & 0.650 (+0.050; +0.030 to +0.070) \\\\'
+    assert rows[2] == 'VIGNETTE & 0.650 (+0.050; +0.030 to +0.070) & 0.650 (+0.050; +0.030 to +0.070) \\\\'
     assert rows[-1] == ('ICD-coded dementia subtype & 0.560 ($-$0.040; $-$0.060 to $-$0.020) & '
                         '0.560 ($-$0.040; $-$0.060 to $-$0.020) \\\\')
     assert body(written[0]['tab_inhospital.tex'])[2].endswith('& --  \\\\'.replace('  ', ' ')), \
@@ -130,7 +131,7 @@ def test_outcomes_rows(written):
 def test_comparison_and_preference(written):
     rows = body(written[0]['tab_compare.tex'])
     a1 = rows[1].split(' & ')
-    assert a1[0] == 'A1: feed-forward (notes + structured)' and a1[1] == '+0.010 (+0.000 to +0.020)'
+    assert a1[0] == 'A1: feed-forward encoder' and a1[1] == '+0.010 (+0.000 to +0.020)'
     assert a1[5:] == ['no', 'no \\\\']
     assert rows[1 + list(ROWS)[1:].index('LDA_notes')].split(' & ')[5] == 'yes'
     assert rows[1 + list(ROWS)[1:].index('A3')].endswith('& no & yes \\\\')
@@ -144,7 +145,7 @@ def test_auprc_and_coefficients(written):
     assert rows[1] == 'Event rate (random score) & 0.120 & 0.120 & 0.120 & -- \\\\'
     assert rows[2] == 'Age and sex only & 0.150 & 0.150 & 0.150 & -- \\\\'
     cell = '0.250 (+0.100; +0.080 to +0.120)'
-    assert rows[3] == f'P: GAT (notes + structured) & {cell} & {cell} & {cell} & -- \\\\'
+    assert rows[3] == f'VIGNETTE & {cell} & {cell} & {cell} & -- \\\\'
     rows = body(written[0]['tab_coefficients.tex'])
     assert rows[1:] == ['Falls \\& trauma & 1.20 (1.10--1.30) & 0.80 (0.70--0.90) & -- \\\\'], \
         'reference topic left out; a failed model shows --'
@@ -264,22 +265,27 @@ def test_external_table_orders_topics_and_counts_matches():
            'e2': {'mean_theta_mimic': [0.3, 0.7], 'mean_theta_eicu_applied': [0.6, 0.4],
                   'pearson_applied_rederived': [0.5, -0.1]},
            'e3': {'icu_patients': 1200, 'mean_theta_icu': [0.45, 0.55], 'cosine': [0.8, 0.71]},
-           'e4': {'patients': 1500, 'deaths': 200, 'auroc_with_topics': [0.7, 0.65, 0.75],
+           'e4': {'patients': 1501, 'deaths': 200, 'auroc_with_topics': [0.7, 0.65, 0.75],
                   'auroc_age_sex': [0.55, 0.5, 0.6], 'gain': [0.15, 0.1, 0.2],
                   'calibration_with_topics': {'expected_observed': 1.05, 'slope': 0.8},
                   'calibration_age_sex': {'expected_observed': 0.33}},
            'heterogeneity': {'largest_hospitals': het, 'other_hospitals': het}}
     ref = {'vocabulary': 10, 'against_a3_on_shared': {'matched_topic': [1, 0], 'cosine': [0.95, 0.6]}}
-    text = paper_results.external_table(rep, ref, ['Falls', 'Sepsis_x'], [0.9, 0.8], [1, 0])
+    feas = {'patients': 1869, 'hospitals': 155, 'gate': {'feasible': True},
+            'share_with_token': {'hfrs:': 0.0, 'goc:': 0.0, 'lab:': 0.99}}
+    text = paper_results.external_table(rep, ref, ['Falls', 'Sepsis_x'], [0.9, 0.8], [1, 0], feas, (74, 72, 0.9649))
     rows = body(text)
-    assert rows[1] == ('Sepsis\\_x & 70\\% & 55\\% & 40\\% & \\textbf{0.95} & 0.50 & \\textbf{0.71} & 0.20 & 0.20 '
-                       '& $-$0.10 \\\\')
+    assert rows[1] == 'Sepsis\\_x & 70\\% & 55\\% & 40\\% & \\textbf{0.95} & 0.50 & \\textbf{0.71} & $-$0.10 \\\\'
     assert rows[2].startswith('Falls & 30\\% & 45\\% & 60\\% & 0.60 & \\textbf{0.90}')
-    assert rows[3] == 'Topics matched &  &  &  & 1/2 & 1/2 & 2/2 & 1/2 & 1/2 &  \\\\'
+    assert rows[3] == 'Topics matched &  &  &  & 1/2 & 1/2 & 2/2 &  \\\\'
     assert 'not accepted' in text and 'AUROC 0.70 (0.65--0.75)' in text
-    assert '1,500' not in text and '40 patients' not in text, 'no patient counts that could be subtracted from the cohort'
-    assert 'with at least one shared token' in text and 'each with about half of the patients' in text
-    assert 'cosine 0.80--0.90' in text
+    assert '1,501' not in text and '40 patients' not in text, 'no counts that could be subtracted from the cohort'
+    assert 'Largest' not in text and 'largest hospitals' not in text, 'no hospital-size analysis'
+    assert 'with at least one shared token' in text and 'cosine 0.80--0.90' in text
+    assert '1,869 patients from 155 hospitals' in text and ': met.' in text
+    assert 'No eICU patient had a frailty or goals-of-care token' in text
+    assert '74 eICU names to 72 MIMIC-IV tests' in text and '96.5\\%' in text and '90\\%' in text
+    assert paper_results.external_table(rep, ref, ['Falls', 'Sepsis_x'], [0.9, 0.8], [1, 0]).count('eICU cohort') == 0
 
 
 def test_external_table_is_optional(written):
@@ -404,3 +410,43 @@ def test_main_tables_use_the_oup_form(written):
     text = paper_results.prognostic_main_table(prognostic_value())
     assert text.startswith('\\begin{table*}[t]') and '\\botrule' in text
     assert '\\bottomrule' in written[0]['tab_robustness.tex'], 'supplementary tables keep the booktabs form'
+
+
+def test_cohort_table_suppresses_small_counts():
+    summary = {'attrition': [['patients with an ADRD admission', 120], ['index admission has a discharge note', 100]],
+               'cohort': {'patients': 100, 'female': 60, 'age_median_iqr': [84.0, 78.0, 89.0], 'death_1y': 30,
+                          'hospital_expire_flag': 5, 'readmit_30d': 19, 'adrd_alzheimer': 40, 'adrd_vascular': 12,
+                          'adrd_frontotemporal': 9, 'adrd_lewy_body': 10, 'adrd_senile_degeneration': '<10',
+                          'adrd_other_specified': 20, 'adrd_unspecified': 50, 'adrd_principal': 11,
+                          'anchor_year_group': {'2008 - 2010': 70, '2017 - 2019': 30},
+                          'split': {'train': 60, 'validation': 10, 'test': 10, 'temporal_test': 20}}}
+    text = paper_results.cohort_table(summary)
+    rows = dict(r[:-3].split(' & ') for r in body(text)[1:])
+    assert rows['Women'] == '60 (60.0\\%)' and rows['Age, median (IQR), years'] == '84 (78--89)'
+    assert rows['In-hospital death'] == '$<$10' and rows['Frontotemporal dementia'] == '$<$10'
+    assert rows['Senile degeneration of the brain'] == '$<$10', 'already suppressed in the summary'
+    assert rows['Readmission within 30 days (of 95 discharged alive)'] == '19 (20.0\\%)'
+    assert rows['2008--2010'] == '70 (70.0\\%)' and rows['Temporal test'] == '20 (20.0\\%)'
+    assert '\\bottomrule' in text and 'adjustbox' in text, 'supplementary form'
+
+
+def test_discrimination_table_joins_the_three_outcomes(written):
+    text = written[0]['tab_discrimination.tex']
+    rows = body(text)
+    assert text.startswith('\\begin{sidewaystable}') and len(rows[0].split(' & ')) == 7
+    assert rows[1] == 'Age and sex only & 0.600 & 0.600 & 0.600 & 0.600 & 0.600 & -- \\\\'
+    cell = '0.650 (+0.050; +0.030 to +0.070)'
+    assert rows[2] == 'VIGNETTE & ' + ' & '.join([cell] * 5) + ' & -- \\\\'
+    assert rows[-1].startswith('Coded dementia subtype')
+
+
+def test_cluster_sensitivity_names_the_primary_clusters():
+    rep = {'k': 2, 'stability': {'min_jaccard': 0.9, 'accepted': True},
+           'seed_stability': {'mean_ari': 0.2, 'accepted': False},
+           'replication': {'test': {'prediction_strength': 0.8}, 'temporal_test': {'prediction_strength': 0.8}},
+           'cluster_sizes': {'train': [75, 25]},
+           'outcomes': {'temporal_test': {'death_1y': {'cox_age_sex_adjusted': {'hazard_ratio': {'1': [1.0, 0.9, 1.1]}}},
+                                          'readmit_30d': {'logit_age_sex_adjusted': {'odds_ratio': {'1': [1.0, 0.9, 1.1]}}}}}}
+    rows = body(paper_results.cluster_sensitivity_table([('Primary', rep), ('k-means', rep)], {'1': 'Falls'}))
+    assert rows[1].split(' & ')[2] == '75\\%, Falls 25\\%'
+    assert rows[2].split(' & ')[2] == '75\\%, 25\\%', 'other analyses can order clusters differently'

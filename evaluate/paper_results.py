@@ -57,10 +57,11 @@ def signed(v, d=3):
     return '--' if v is None else f'{round(v, d) + 0.0:+.{d}f}'.replace('-', '$-$')
 
 
-def table(head, rows, spec, caption, label, note=None, wide=False, oup=False):
+def table(head, rows, spec, caption, label, note=None, wide=False, oup=False, landscape=False):
     # wide: a float across both columns of a two-column page. oup: the OUP template's form (tabular* at full width,
     # \botrule, tablenotes, no scaling), for main-text tables; otherwise booktabs and adjustbox, for the supplement
-    env = 'table*' if wide else 'table'
+    # landscape: a supplementary table too wide for a portrait page (sidewaystable, package rotating)
+    env = 'sidewaystable' if landscape else 'table*' if wide else 'table'
     if oup:
         width = '\\textwidth' if wide else '\\columnwidth'
         out = [f"\\begin{{{env}}}[{'t' if wide else '!t'}]", f'\\caption{{{caption}\\label{{{label}}}}}%', '\\tabcolsep=0pt%',
@@ -71,7 +72,7 @@ def table(head, rows, spec, caption, label, note=None, wide=False, oup=False):
         if note:
             out += ['\\begin{tablenotes}%', f'\\item {note}', '\\end{tablenotes}']
         return '\n'.join(out + [f'\\end{{{env}}}', ''])
-    out = [f'\\begin{{{env}}}[htbp]', '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
+    out = [f'\\begin{{{env}}}' + ('' if landscape else '[htbp]'), '\\centering', '\\small', f'\\caption{{{caption}}}', f'\\label{{{label}}}',
            '\\begin{adjustbox}{max width=\\linewidth}', f'\\begin{{tabular}}{{{spec}}}', '\\toprule',
            ' & '.join(head) + ' \\\\', '\\midrule']
     out += [' & '.join(r) + ' \\\\' for r in rows]
@@ -82,8 +83,46 @@ def table(head, rows, spec, caption, label, note=None, wide=False, oup=False):
 
 
 def row_name(key):
-    name, data = {**ROWS, **NO_T}[key]
-    return f'{tex(name)} ({tex(data)})'
+    # The main-text names, so that supplementary tables match the paper
+    name = MAIN_NAMES.get(key) or {**ROWS, **NO_T}[key][0]
+    return tex(name) + (' (post hoc)' if key in POST_HOC else '')
+
+
+SUBTYPE_ROWS = [('adrd_alzheimer', "Alzheimer's disease"), ('adrd_vascular', 'Vascular dementia'),
+                ('adrd_frontotemporal', 'Frontotemporal dementia'), ('adrd_lewy_body', 'Lewy body dementia'),
+                ('adrd_senile_degeneration', 'Senile degeneration of the brain'),
+                ('adrd_other_specified', 'Dementia in other diseases'), ('adrd_unspecified', 'Unspecified dementia')]
+SPLIT_NAMES = [('train', 'Training'), ('validation', 'Validation'), ('test', 'Test'), ('temporal_test', 'Temporal test')]
+
+
+def count_pct(n, total):
+    # Counts below 10 are shown as <10, without a percentage
+    if isinstance(n, str) or n < 10:
+        return '$<$10'
+    return f'{n:,} ({100 * n / total:.1f}\\%)'
+
+
+def cohort_table(summary):
+    # Cohort characteristics from the build summary (aggregates only)
+    c = summary['cohort']
+    n = c['patients']
+    survivors = n - c['hospital_expire_flag']
+    age = c['age_median_iqr']
+    rows = [['Patients', f'{n:,}'], ['Age, median (IQR), years', f'{age[0]:.0f} ({age[1]:.0f}--{age[2]:.0f})'],
+            ['Women', count_pct(c['female'], n)],
+            ['\\textit{Outcomes}', ''], ['Death within 1 year of discharge', count_pct(c['death_1y'], n)],
+            ['In-hospital death', count_pct(c['hospital_expire_flag'], n)],
+            [f'Readmission within 30 days (of {survivors:,} discharged alive)', count_pct(c['readmit_30d'], survivors)],
+            ['\\textit{Dementia codes}', '']]
+    rows += [[name, count_pct(c[key], n)] for key, name in SUBTYPE_ROWS]
+    rows += [['Dementia as principal diagnosis', count_pct(c['adrd_principal'], n)], ['\\textit{Year group}', '']]
+    rows += [[tex(g.replace(' - ', '--')), count_pct(v, n)] for g, v in c['anchor_year_group'].items()]
+    rows += [['\\textit{Split}', '']] + [[name, count_pct(c['split'][key], n)] for key, name in SPLIT_NAMES]
+    attrition = '; '.join(f'{tex(step)}: {k:,}' for step, k in summary['attrition'])
+    return table(['Characteristic', 'Patients with dementia'], rows, 'lr', 'Cohort characteristics.', 'tab:cohort',
+                 'Index admission: the first admission with a dementia code. Patients can have codes of several '
+                 f"subtypes (Supplementary Table S1). Year group: MIMIC-IV's three-year date groups; the latest "
+                 f'forms the temporal test set. Selection: {attrition}. Counts below 10 are shown as $<$10.')
 
 
 def t_selection_table(reports):
@@ -120,34 +159,32 @@ def t_selection_table(reports):
 
 
 def robustness_table(reports):
+    # What main-text Table 1 leaves out: the replication cosines and the confounding flags
     rows = []
     for key, r in reports.items():
-        st = r['stability']
-        cells = [row_name(key), f"{num(st['mean_stability'])} ({min(st['topic_cosine']):.2f})",
-                 'yes' if st['accepted'] else 'no']
+        cells = [row_name(key)]
         for s, _ in SPLITS:
-            rep = r['replication'][s]
-            k = sum(c >= 0.7 for c in rep['topic_cosine'])
-            cells.append(f"{k}/{len(rep['topic_cosine'])} ({min(rep['topic_cosine']):.2f})"
-                         + ('' if rep['accepted'] else '$^{\\times}$'))
-        hyp = r['coherence']['hypotheses'].values()
-        used = [h for h in hyp if h['recovered'] is not None]
-        cells.append(f"{sum(h['recovered'] for h in used)}/{len(used)}" if used else 'n/a')
-        cells.append(num(np.mean([v['npmi_top10'] for v in r['coherence']['topics'].values()]), 2))
-        conf = r['confounding_dev'].values()
-        cells.append(str(sum(c['era_flag'] != 'none' for c in conf)))
-        cells.append(str(sum(c['density_flag'] for c in conf)))
+            cos = r['replication'][s]['topic_cosine']
+            cells.append(', '.join(f'{c:.2f}' for c in sorted(cos)))
+        conf = list(r['confounding_dev'].values())
+        era = [c['era_eta2'] for c in conf]
+        rad = [c.get('radiology_eta2', 0) for c in conf]
+        for vals in (era, rad):
+            n, red = sum(v >= 0.06 for v in vals), sum(v >= 0.14 for v in vals)
+            cells.append(f'{n}' + (f' ({red} strong)' if red else '') + f'; max {max(vals):.3f}')
+        dens = [c['density_spearman'] for c in conf]
+        cells.append(f"{sum(c['density_flag'] for c in conf)}; max {max(abs(d) for d in dens):.2f}")
         rows.append(cells)
-    head = ['Model', 'Stability (min)', 'Accepted', 'Replication: test', 'Replication: temporal', 'Markers',
-            'NPMI', 'Era', 'Density']
-    return table(head, rows, 'lcccccccc',
-                 'Stability, replication, coherence and confounding at the chosen $T$.', 'tab:robustness',
-                 'Stability: mean (minimum) matched topic cosine across seeds; accepted if at least 80\\% of topics '
-                 'reach 0.8 and none falls below 0.6. Replication: topics of the model re-derived on the split alone '
-                 'matched at cosine $\\geq 0.7$ (minimum cosine); $^{\\times}$ fewer than 80\\% replicated. Markers: '
-                 'pre-specified marker hypotheses recovered (n/a: no marker in the vocabulary). NPMI: mean over topics '
-                 'of the top-10 features on validation patients. Era, Density: topics flagged for coding era '
-                 '($\\eta^2 \\geq 0.06$) or for documentation density ($|\\rho| \\geq 0.5$ with the number of features).')
+    head = ['Method', 'Replication cosines: test', 'temporal', 'Coding era', 'Note availability', 'Data density']
+    return table(head, rows, 'lccccc', 'Replication cosines and confounding flags at the chosen $T$.',
+                 'tab:robustness',
+                 'Replication cosines: matched $\\beta$ cosine of each topic of the model refitted on the held-out set '
+                 'alone, in ascending order (replicated from 0.7). Confounding, in development patients: number of '
+                 'topics flagged, with the largest value. Coding era and note availability: variance of the topic share '
+                 'explained ($\\eta^2$) by the ICD version and by whether the admission had a radiology report, flagged '
+                 'from 0.06 and strong from 0.14 (a strong flag counts against a method in the preference rule). Data '
+                 'density: Spearman correlation of the topic share with the number of tokens, flagged from 0.5 in '
+                 'absolute value.')
 
 
 def methods_table(reports, comp):
@@ -232,6 +269,31 @@ def outcomes_table(comp, keys, outcome, caption, label):
                  'shares enter per 10 percentage points, with the most prevalent topic as reference. -- not estimable.')
 
 
+DISC_OUTCOMES = [('death_1y', '1-year death'), ('readmit_30d', 'Readmission'), ('in_hospital_death', 'In-hospital death')]
+
+
+def discrimination_table(comp, keys):
+    # The three outcome tables in one: value (gain over age and sex; 95% interval) per outcome and held-out set
+    cols = [(o, s) for o, _ in DISC_OUTCOMES for s, _ in SPLITS]
+    rows = [['Age and sex only'] + [num(boot_row(comp, o, s).get('base')) for o, s in cols]]
+    for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'Coded dementia subtype')]:
+        cells = []
+        for o, s in cols:
+            m = boot_row(comp, o, s).get('methods', {}).get(key)
+            cells.append('--' if m is None else f"{num(m['value'])} ({signed(m['gain'])}; {interval(m['gain_ci'])})")
+        rows.append([title] + cells)
+    head = ['Method (with age and sex)'] + [f'{n}: {sn.lower()}' if i == 0 else sn.lower()
+                                            for n_i, (_, n) in enumerate(DISC_OUTCOMES)
+                                            for i, (_, sn) in enumerate(SPLITS)]
+    return table(head, rows, 'l' + 'c' * len(cols), 'Discrimination of every method on held-out patients.',
+                 'tab:discrimination',
+                 'C-index (1-year death) or AUROC (30-day readmission, among hospital survivors; in-hospital death): '
+                 'value (gain over age and sex; 95\\% paired bootstrap interval, '
+                 f"{comp['n_boot']} resamples). Models fitted on development patients; topic shares enter per 10 "
+                 'percentage points, against the most prevalent topic. In-hospital death is weak evidence, as diagnoses '
+                 'are coded over the whole stay. -- not estimable.', landscape=True)
+
+
 def comparison_table(comp, keys):
     primary = comp['primary']
     rows = []
@@ -248,11 +310,12 @@ def comparison_table(comp, keys):
             cells += ['yes' if pref.get(f'{primary} over {key}', {}).get('preferred') else 'no',
                       'yes' if pref.get(f'{key} over {primary}', {}).get('preferred') else 'no']
         rows.append(cells)
+    name = tex(MAIN_NAMES[primary])
     head = ['Compared with', '1-year death: test', 'temporal', 'Readmission: test', 'temporal',
-            f'{tex(primary)} preferred', f'Preferred over {tex(primary)}']
-    return table(head, rows, 'lcccccc', f'Comparison of the primary model ({tex(primary)}) with every other method.',
+            f'{name} preferred', f'Preferred over {name}']
+    return table(head, rows, 'lcccccc', f'Comparison of {name} with every other method.',
                  'tab:compare',
-                 f'Difference in C-index (1-year death) and AUROC (30-day readmission), {tex(primary)} minus the other '
+                 f'Difference in C-index (1-year death) and AUROC (30-day readmission), {name} minus the other '
                  'method, with 95\\% paired bootstrap interval. Preferred: the pre-specified rule (meets every '
                  'acceptance criterion the other meets; improves replication, discrimination or marker hypotheses; '
                  'no new red confounding flag). n/a: the ICD subtype is not a topic model; post hoc analyses are outside the '
@@ -276,7 +339,7 @@ def auprc_table(comp, keys):
     return table(head, rows, 'lcccc', 'Area under the precision--recall curve (descriptive).', 'tab:auprc',
                  'AUPRC on held-out patients: value (gain over age and sex; 95\\% paired bootstrap interval, '
                  f"{comp['n_boot']} resamples, the same as for the AUROC). Added after the results were seen "
-                 '(specification change log, 2026-11-09); not part of the comparison rule. The event rate is the '
+                 '(Supplementary Section S1.6); not part of the comparison rule. The event rate is the '
                  'AUPRC of a random score. Readmission: hospital survivors. -- not estimable.')
 
 
@@ -294,7 +357,7 @@ def coefficients_table(r, labels):
         rows.append(cells)
     ref = labels.get(str(o['reference_topic']), f"Topic {o['reference_topic']}")
     return table(['Topic', 'HR 1-year death', 'OR 30-day readmission', 'OR in-hospital death'], rows, 'lccc',
-                 'Outcome models of the primary model (P): coefficients per 10 percentage points of topic share.',
+                 'Outcome models of VIGNETTE: coefficients per 10 percentage points of topic share.',
                  'tab:coefficients',
                  f'Relative to the reference topic ({tex(ref)}), adjusted for age and sex; fitted on development '
                  'patients, with 95\\% confidence intervals. HR: hazard ratio (Cox). OR: odds ratio (logistic; '
@@ -322,7 +385,7 @@ def topics_table(r, labels):
                      '--' if cif is None else f'{100 * cif:.1f}\\%'])
     head = ['Topic', 'Share', 'Stability', 'Repl.\\ test', 'Repl.\\ temporal', 'NPMI', 'HR 1-year death (95\\% CI)',
             '30-day readmission']
-    return table(head, rows, 'lccccccc', 'Topics of the primary model (P, $T=4$).', 'tab:topics',
+    return table(head, rows, 'lccccccc', 'Topics of VIGNETTE ($T=4$).', 'tab:topics',
                  'Topic names: short forms of the names agreed in blinded clinician review. '
                  'Share: mean topic share in development patients. '
                  'Stability and replication: matched topic cosine. HR: hazard ratio of 1-year death per 10 percentage '
@@ -360,7 +423,7 @@ def specificity_table(s, names, order, caption, label):
     tests = '; '.join(f"{name}: LR {mod[o]['lr_statistic']:.1f}, {mod[o]['df']} df, {p_value(mod[o]['p'])}"
                       for o, name in [('death_1y', '1-year death'), ('readmit_30d', 'readmission')] if 'p' in mod[o])
     head = ['Topic', 'Recurrence: cosine (ADRD stability)', 'Recurs', 'Enrichment: $\\theta$ ratio (95\\% CI)',
-            'Effect modification: HR ratio, 1-year death', 'Effect modification: OR ratio, readmission', 'Framing']
+            'Effect modification: HR ratio, 1-year death', 'Effect modification: OR ratio, readmission', 'Label']
     return table(head, rows, 'lcccccl', caption, label,
                  'Recurrence: mean matched cosine of six refits on comparison patients, without dementia-defining '
                  'tokens (ADRD seed stability in brackets); a topic recurs if the cosine is at least 0.7. Enrichment: '
@@ -369,7 +432,7 @@ def specificity_table(s, names, order, caption, label):
                  'interaction of topic share (per 10 '
                  'percentage points, against the reference topic) with dementia; values below 1 mean a weaker '
                  f'association in dementia. Global likelihood-ratio tests: {tests}. $^{{*}}$ modified: significant global '
-                 'test and an interval excluding 1. Framing: the rule fixed in the specification (0.13).')
+                 'test and an interval excluding 1. Label: the pre-specified rule (main text, Section 2.8).')
 
 
 def specificity_main_table(s, names, order, s_first=None):
@@ -431,8 +494,7 @@ def persistence_table(b, names, order):
                  "$\\kappa$: Cohen's kappa of the dominant topic (1,000 bootstrap resamples). Topic columns: Pearson "
                  'correlation of topic share between the two admissions (persistent if at least 0.4). Level: '
                  'patient-level if $\\kappa \\geq 0.4$ and its lower limit $> 0.2$; admission-level if $\\kappa < 0.2$; '
-                 'partly persistent otherwise. Topics are described as patient-level only at the patient level '
-                 '(specification 0.13).')
+                 'partly persistent otherwise.')
 
 
 def characteristics_table(c, names, order):
@@ -660,8 +722,8 @@ def cluster_table(sec, labels):
                       for s, split in SPLITS)
     head = ['Cluster', 'Share: train', 'temporal', 'Bootstrap Jaccard', 'Profile $\\rho$: test', 'temporal',
             '1-year death: test', 'temporal', 'Readmission: test', 'temporal']
-    return table(head, rows, 'l' + 'c' * 9, 'Secondary analysis: clusters of the primary model\'s topic shares '
-                 f'(P, $T=4$; Gaussian mixture, $K={k}$).', 'tab:clusters',
+    return table(head, rows, 'l' + 'c' * 9, 'Secondary analysis: clusters of VIGNETTE\'s topic shares '
+                 f'($T=4$; Gaussian mixture, $K={k}$).', 'tab:clusters',
                  'Gaussian mixture on the centred log-ratio transform of $\\theta$, fitted on training patients. '
                  f'Choice of $K$ by the minimum bootstrap Jaccard on validation patients ({sel}; -- a cluster below '
                  f"5\\%). Bootstrap Jaccard: {sec['n_boot']} resamples of training patients (stable if at least 0.75). "
@@ -677,10 +739,11 @@ def cluster_table(sec, labels):
                  f"{conf['era_cramers_v']:.2f}, data density $\\eta^2$ {conf['data_density_eta2']:.3f}.")
 
 
-def cluster_sensitivity_table(reports):
-    # reports: [(row name, harness report)], the primary clustering first
+def cluster_sensitivity_table(reports, labels=None):
+    # reports: [(row name, harness report)], the primary clustering first; labels name the primary analysis's clusters
+    labels = labels or {}
     rows = []
-    for name, r in reports:
+    for i, (name, r) in enumerate(reports):
         if 'k' not in r:
             rows.append([tex(name)] + ['--'] * 8)
             continue
@@ -689,23 +752,23 @@ def cluster_sensitivity_table(reports):
         hr = tem['death_1y']['cox_age_sex_adjusted']['hazard_ratio']
         orr = tem['readmit_30d']['logit_age_sex_adjusted']['odds_ratio']
         sizes = np.array(r['cluster_sizes']['train'])
-        rows.append([tex(name), str(r['k']), ', '.join(f'{100 * v / sizes.sum():.0f}\\%' for v in sizes),
+        named = [f"{tex(labels[str(c)])} " if i == 0 and str(c) in labels else '' for c in range(len(sizes))]
+        rows.append([tex(name), str(r['k']), ', '.join(f'{n}{100 * v / sizes.sum():.0f}\\%' for n, v in zip(named, sizes)),
                      f"{st['min_jaccard']:.2f}" + ('' if st['accepted'] else '$^{\\times}$'),
                      f"{seed['mean_ari']:.2f}" + ('' if seed['accepted'] else '$^{\\times}$'),
                      f"{rep['test']['prediction_strength']:.2f}", f"{rep['temporal_test']['prediction_strength']:.2f}",
                      '; '.join(ci(v) for v in hr.values()), '; '.join(ci(v) for v in orr.values())])
     head = ['Analysis', '$K$', 'Cluster shares (train)', 'Bootstrap Jaccard (min)', 'Seed ARI',
             'Prediction strength: test', 'temporal', 'HR 1-year death (temporal)', 'OR readmission (temporal)']
-    return table(head, rows, 'lcccccccc', 'Sensitivity analyses of the secondary cluster analysis.',
-                 'tab:clusters_sensitivity',
-                 'Each analysis chooses $K$ by its own rule and is evaluated as in Table~\\ref{tab:clusters}. '
-                 '$^{\\times}$ not accepted (bootstrap: all clusters at least 0.6 and median at least 0.75; seed ARI '
-                 'at least 0.6). '
-                 'Hazard and odds ratios against the largest cluster, adjusted for age and sex, temporal-test '
-                 'patients. '
-                 'k-means: the same embedding clustered by k-means. Without goals-of-care and frailty tokens: the six '
-                 'trained models applied unchanged with these tokens removed from the input, then clustered as in the '
-                 'primary analysis.')
+    return table(head, rows, 'lcccccccc', 'Secondary cluster analysis of VIGNETTE\'s topic shares ($T=4$) and its '
+                 'sensitivity analyses.', 'tab:clusters_sensitivity',
+                 'Primary: Gaussian mixture on the centred log-ratio of $\\theta$, fitted on training patients, $K$ '
+                 'chosen by the minimum bootstrap Jaccard (Supplementary Section S1.5). $^{\\times}$ not accepted '
+                 '(bootstrap Jaccard: every cluster at least 0.6 and median at least 0.75; seed ARI: mean adjusted Rand '
+                 'index across the six training seeds, at least 0.6; prediction strength: at least 0.6). Hazard and '
+                 'odds ratios (95\\% CI) against the largest cluster, adjusted for age and sex, in temporal-test '
+                 'patients. k-means: the same embedding clustered by k-means. Without goals-of-care and frailty '
+                 'tokens: the trained models applied unchanged with these tokens removed from the input.')
 
 
 def external_names(ref_topics, p_topics, labels):
@@ -718,12 +781,11 @@ def external_names(ref_topics, p_topics, labels):
     return cols.tolist(), [labels.get(str(c), f'Topic {c}') for c in cols], cos.astype(float).tolist()
 
 
-def external_table(rep, ref, names, name_cos, order):
+def external_table(rep, ref, names, name_cos, order, feas=None, labs=None):
+    # feas: feasibility.json of the eICU cohort; labs: (eICU lab names, MIMIC-IV items, agreement of the range rule)
     # Every list in rep is indexed by reference topic; ref compares the reference with the published model
     to_a3 = {r: c for r, c in zip(ref['against_a3_on_shared']['matched_topic'], ref['against_a3_on_shared']['cosine'])}
-    het = rep['heterogeneity']
-    cosines = [[to_a3[t] for t in range(len(names))], rep['e1']['cosine'], rep['e3']['cosine'],
-               het['largest_hospitals']['cosine'], het['other_hospitals']['cosine']]
+    cosines = [[to_a3[t] for t in range(len(names))], rep['e1']['cosine'], rep['e3']['cosine']]
 
     def cos(v):
         return f'\\textbf{{{v:.2f}}}' if v >= 0.7 else f'{v:.2f}'
@@ -736,8 +798,26 @@ def external_table(rep, ref, names, name_cos, order):
     rows.append(['Topics matched', '', '', ''] + [f'{sum(v >= 0.7 for v in c)}/{len(c)}' for c in cosines] + [''])
     e4 = rep['e4']
     head = ['Topic', 'Share: MIMIC', 'MIMIC ICU', 'eICU', 'Reference vs published', 'eICU refit', 'MIMIC ICU refit',
-            'Largest hospitals', 'Other hospitals', 'Applied vs refit ($r$)']
-    return table(head, rows, 'l' + 'c' * 9, 'External replication of the structured-data topics in eICU-CRD.',
+            'Applied vs refit ($r$)']
+    cohort = ''
+    if feas:
+        gate = 'met' if feas['gate']['feasible'] else 'not met'
+        absent = [p for p, v in [('frailty', feas['share_with_token'].get('hfrs:')),
+                                 ('goals-of-care', feas['share_with_token'].get('goc:'))] if v == 0]
+        cohort = ('eICU cohort: the earliest hospital stay with a dementia code per patient, aged 50 or over ("$>$ 89" '
+                  f"counted as 90), with known sex and discharge status; {feas['patients']:,} patients from "
+                  f"{feas['hospitals']} hospitals, tokens from the first ICU stay. Feasibility, fixed before any eICU "
+                  'data were read (at least 1,500 patients from 20 hospitals, at least 70\\% of every topic\'s '
+                  '$\\beta$ on shared tokens, at least half of the patients with a laboratory and a drug token): '
+                  f'{gate}. ')
+        if absent:
+            cohort += (f"No eICU patient had a {' or '.join(absent)} token, as eICU's problem-list diagnoses contain "
+                       'none of these codes. ')
+    if labs:
+        cohort += (f'Laboratory tests mapped by name and unit ({labs[0]} eICU names to {labs[1]} MIMIC-IV tests); the '
+                   f'reference-range rule agreed with MIMIC-IV\'s abnormal flag in {100 * labs[2]:.1f}\\% of results. '
+                   'Drugs mapped by RxNorm ingredient and brand names. ')
+    return table(head, rows, 'l' + 'c' * 7, 'External replication of the structured-data topics in eICU-CRD.',
                  'tab:external',
                  'Reference: the structured-data model (A3, $T=4$) refitted on MIMIC-IV training patients with the '
                  f"{ref['vocabulary']} tokens that can be derived in both databases. Share: mean topic share from the "
@@ -746,10 +826,8 @@ def external_table(rep, ref, names, name_cos, order):
                  'Cosine columns: matched $\\beta$ cosine with the reference, bold if at least 0.7. Reference vs '
                  'published: the reference against A3 on the shared tokens. eICU refit: refitted on eICU '
                  f"({'accepted' if rep['e1']['accepted'] else 'not accepted'}; acceptance needs at least 80\\% of "
-                 f"topics matched). MIMIC ICU refit: refitted on the {rep['e3']['icu_patients']:,} MIMIC ICU patients. "
-                 f"Largest and other hospitals: eICU refitted separately in the "
-                 f"{het['largest_hospitals']['hospitals']} largest hospitals and the other "
-                 f"{het['other_hospitals']['hospitals']}, each with about half of the patients (descriptive). "
+                 'topics matched), trained on a random 90\\% of eICU patients with early stopping on the other 10\\%. '
+                 f"MIMIC ICU refit: refitted on the {rep['e3']['icu_patients']:,} MIMIC ICU patients. "
                  '$r$: Pearson correlation in eICU between the applied topic share and that of the matched eICU-refit '
                  f"topic. In-hospital death in eICU ({e4['deaths']} deaths; weak evidence, since diagnoses are coded "
                  f"over the whole stay): AUROC {ci(e4['auroc_with_topics'])} with topic shares and age and sex, "
@@ -758,8 +836,9 @@ def external_table(rep, ref, names, name_cos, order):
                  f"Expected/observed deaths {e4['calibration_with_topics']['expected_observed']:.2f} with topics "
                  f"(calibration slope {e4['calibration_with_topics']['slope']:.2f}) and "
                  f"{e4['calibration_age_sex']['expected_observed']:.2f} with age and sex only. Topics are named after "
-                 f'the matched topic of the primary model (P; $\\beta$ cosine {min(name_cos):.2f}--{max(name_cos):.2f} '
-                 'on the shared tokens); their shares differ from those of P because the models differ.')
+                 f'the matched topic of VIGNETTE ($\\beta$ cosine {min(name_cos):.2f}--{max(name_cos):.2f} '
+                 'on the shared tokens); their shares differ from those of VIGNETTE because the models differ. '
+                 + cohort.rstrip())
 
 
 def grid_table(grid):
@@ -849,6 +928,7 @@ def main(argv=None):
     parser.add_argument('--eicu_dir', type=str, help='holds replication.json and reference.json of the eICU replication')
     parser.add_argument('--baseline', action='append', default=[],
                         help='NAME=report.json of a clustering baseline (harness report); repeatable')
+    parser.add_argument('--summary', type=str, help='summary.json of the cohort build (aggregates), for the cohort table')
     parser.add_argument('--out_dir', type=str, required=True)
     args = parser.parse_args(argv)
     reports = {}
@@ -881,12 +961,16 @@ def main(argv=None):
                                              'In-hospital death (weak evidence: diagnoses are coded over the whole stay).',
                                              'tab:inhospital'),
         'tab_compare.tex': comparison_table(comp, keys),
+        'tab_discrimination.tex': discrimination_table(comp, keys),
         'tab_auprc.tex': auprc_table(comp, keys),
         'tab_coefficients.tex': coefficients_table(p, labels.get('topics', {})),
         'tab_topics.tex': topics_table(p, labels.get('topics', {})),
         'tab_grid.tex': grid_table(grid),
         'tab_methods.tex': methods_table({**reports, **no_t}, comp),
     }
+    if args.summary:
+        with open(args.summary) as f:
+            tables['tab_cohort.tex'] = cohort_table(json.load(f))
     if args.baseline:
         baselines = []
         for item in args.baseline:
@@ -902,8 +986,7 @@ def main(argv=None):
         with open(spec_path) as f:
             s4 = json.load(f)
         tables['tab_specificity.tex'] = specificity_table(
-            s4, names, order, 'Dementia specificity of the primary model (P, $T=4$; comparison matched on prior '
-            'admission status).', 'tab:specificity')
+            s4, names, order, 'Dementia specificity of VIGNETTE ($T=4$): effect sizes.', 'tab:specificity')
         first_path = os.path.join(args.step4_dir, 'specificity_T4_first.json')
         s_first = None
         if os.path.exists(first_path):
@@ -914,8 +997,8 @@ def main(argv=None):
         tables['tab_characteristics.tex'] = characteristics_table(s4['C_characteristics'], names, order)
         for file, caption, label, t8 in [
                 ('specificity_T4_first.json', 'Sensitivity analysis: comparison patients indexed at their first '
-                 'eligible admission (P, $T=4$).', 'tab:specificity_first', False),
-                ('specificity_T8.json', 'Sensitivity analysis: P at $T=8$. Topics are named by their closest $T=4$ '
+                 'eligible admission (VIGNETTE, $T=4$).', 'tab:specificity_first', False),
+                ('specificity_T8.json', 'Sensitivity analysis: VIGNETTE at $T=8$. Topics are named by their closest $T=4$ '
                  'topic ($\\beta$ cosine).', 'tab:specificity_t8', True)]:
             path = os.path.join(args.step4_dir, file)
             if not os.path.exists(path):
@@ -947,7 +1030,7 @@ def main(argv=None):
                 with open(path) as f:
                     sens.append((name, json.load(f)))
         if len(sens) > 1:
-            tables['tab_clusters_sensitivity.tex'] = cluster_sensitivity_table(sens)
+            tables['tab_clusters_sensitivity.tex'] = cluster_sensitivity_table(sens, labels.get('clusters', {}))
     if args.eicu_dir:
         with open(os.path.join(args.eicu_dir, 'replication.json')) as f:
             rep = json.load(f)
@@ -958,7 +1041,18 @@ def main(argv=None):
                                          labels.get('topics', {}))
         p_order = topic_order(p)
         order = sorted(range(len(matched)), key=lambda t: p_order.index(matched[t]))
-        tables['tab_external.tex'] = external_table(rep, ref, names, name_cos, order)
+        feas, labs = None, None
+        feas_path = os.path.join(args.eicu_dir, 'feasibility.json')
+        if os.path.exists(feas_path):
+            with open(feas_path) as f:
+                feas = json.load(f)
+        lab_path = os.path.join(args.eicu_dir, 'lab_reference.csv')
+        if os.path.exists(lab_path):
+            import pandas as pd
+            from eicu_cohort import EICU_LABS
+            lr = pd.read_csv(lab_path)
+            labs = (len(EICU_LABS), len(lr), float((lr.agreement * lr.n_rows).sum() / lr.n_rows.sum()))
+        tables['tab_external.tex'] = external_table(rep, ref, names, name_cos, order, feas, labs)
     for name, text in tables.items():
         with open(os.path.join(args.out_dir, name), 'w') as f:
             f.write(text)
