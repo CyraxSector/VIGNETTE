@@ -186,9 +186,10 @@ def methods_table(reports, comp):
                  'Stability: mean (minimum) matched topic cosine across training seeds (LDA: bootstrap refits); '
                  'replication: topics of the model refitted on the held-out set alone matched at cosine $\\geq 0.7$. '
                  '$^{\\times}$ acceptance criterion not met. Subgroups: hypothesised subgroups recovered from marker '
-                 'tokens (n/a: no marker in the vocabulary). NPMI: mean over topics. Preferred: the pre-specified rule; '
+                 'tokens (n/a: no marker in the vocabulary). NPMI: normalised pointwise mutual information of the ten '
+                 'leading tokens, mean over topics. LDA: latent Dirichlet allocation. Preferred: the pre-specified rule; '
                  'post hoc analyses are outside it. $T$ none: no admissible number of topics. Discrimination '
-                 'differences and the clustering baselines are in the Supplementary Material.', wide=True, oup=True)
+                 'differences and the clustering baselines: Supplementary Tables S7 and S8.', wide=True, oup=True)
 
 
 def cluster_baselines_table(baselines):
@@ -394,8 +395,11 @@ def specificity_main_table(s, names, order, s_first=None):
                  'tab:specificity_main',
                  'Recurrence: mean matched cosine of six refits on comparison patients without dementia (does not recur '
                  'below 0.7). Enrichment: mean topic share, patients with dementia over matched comparison patients in '
-                 'held-out pairs (enriched above 1.25). Modified: significant global interaction test and an interval '
-                 'excluding 1. Label: the pre-specified rule. First-admission matching: comparison patients indexed '
+                 'held-out pairs (enriched if the 95\\% interval lies above 1.25). Modified: dementia modifies the '
+                 'topic\'s association with the outcome (significant global interaction test and an interval excluding 1); '
+                 'reference: the reference topic of the outcome models. Label: the pre-specified rule; as the model '
+                 'replicated, a topic is dementia-specific if it does not recur or is modified, dementia-enriched if only '
+                 'enriched, and otherwise a shared presentation phenotype. First-admission matching: comparison patients indexed '
                  'at their first eligible admission, as originally specified. Full results in the Supplementary '
                  'Material.', wide=bool(s_first), oup=True)
 
@@ -518,7 +522,8 @@ def prognostic_main_table(pv, comp=None):
     rows, verdicts = [], []
     for key, title in PV_PANELS:
         a, models = pv[key], pv[key]['models']
-        rows.append(panel(title, 5))
+        # A plain first cell rather than \multicolumn, which fails inside the OUP template's tabular*
+        rows.append([f"\\textit{{{title.split(' (')[0]}}}"] + [''] * 4)
         rows.append(['Age and sex'] + [num(models['MP'][o][s][base]) for o, base, _ in PV_MAIN for s, _ in SPLITS])
         rows += [[f'+ {name}'] + [num(models[m][o][s][full]) for o, _, full in PV_MAIN for s, _ in SPLITS]
                  for m, name in PV_MODELS]
@@ -533,12 +538,14 @@ def prognostic_main_table(pv, comp=None):
         verdicts.append(f"{title.split(' (')[0]}: {pv_sentence(a)}.")
     head = ['Model', '1-year death: test', 'temporal', 'Readmission: test', 'temporal']
     return table(head, rows, 'lcccc', 'Prognostic value of the topics.', 'tab:prognostic_main',
-                 'C-index (1-year death) and AUROC (30-day readmission, hospital survivors) on held-out patients; '
-                 'models fitted on development patients. Differences with 95\\% paired bootstrap intervals '
+                 'C-index (1-year death) and area under the ROC curve (AUROC; 30-day readmission, hospital survivors) '
+                 'on held-out patients; models fitted on development patients, all with age and sex. Primary '
+                 'analysis: diagnosis codes of the index admission included. Differences with 95\\% paired bootstrap intervals '
                  f"({pv['n_boot']:,} resamples); a model is better if the interval lies above 0 on at least one held-out "
                  'set and below 0 on none. Dementia topics: VIGNETTE; general topics: the same configuration refitted '
                  'on matched patients without dementia; scores: Charlson (without dementia), Elixhauser and the '
-                 'Hospital Frailty Risk Score (without dementia categories). At admission: diagnosis tokens removed '
+                 'Hospital Frailty Risk Score (without dementia categories); coded dementia subtype: indicators of the '
+                 'ICD-coded subtype in place of topics (primary analysis only). At admission: diagnosis tokens removed '
                  'without refitting, and scores from admissions in the prior two years. Conclusions by the '
                  f"pre-specified rule. {' '.join(verdicts)}", wide=True, oup=True)
 
@@ -735,15 +742,14 @@ def external_table(rep, ref, names, name_cos, order):
                  'Reference: the structured-data model (A3, $T=4$) refitted on MIMIC-IV training patients with the '
                  f"{ref['vocabulary']} tokens that can be derived in both databases. Share: mean topic share from the "
                  'reference model applied unchanged (MIMIC: all patients; MIMIC ICU: patients with an ICU stay in the '
-                 f"index admission; eICU: {e4['patients']:,} patients, those without any shared token excluded). "
+                 'index admission; eICU: patients with at least one shared token, fewer than 10 excluded). '
                  'Cosine columns: matched $\\beta$ cosine with the reference, bold if at least 0.7. Reference vs '
                  'published: the reference against A3 on the shared tokens. eICU refit: refitted on eICU '
                  f"({'accepted' if rep['e1']['accepted'] else 'not accepted'}; acceptance needs at least 80\\% of "
                  f"topics matched). MIMIC ICU refit: refitted on the {rep['e3']['icu_patients']:,} MIMIC ICU patients. "
                  f"Largest and other hospitals: eICU refitted separately in the "
-                 f"{het['largest_hospitals']['hospitals']} largest hospitals "
-                 f"({het['largest_hospitals']['patients']:,} patients) and the other "
-                 f"{het['other_hospitals']['hospitals']} ({het['other_hospitals']['patients']:,}; descriptive). "
+                 f"{het['largest_hospitals']['hospitals']} largest hospitals and the other "
+                 f"{het['other_hospitals']['hospitals']}, each with about half of the patients (descriptive). "
                  '$r$: Pearson correlation in eICU between the applied topic share and that of the matched eICU-refit '
                  f"topic. In-hospital death in eICU ({e4['deaths']} deaths; weak evidence, since diagnoses are coded "
                  f"over the whole stay): AUROC {ci(e4['auroc_with_topics'])} with topic shares and age and sex, "
@@ -757,9 +763,10 @@ def external_table(rep, ref, names, name_cos, order):
 
 
 def grid_table(grid):
-    names = {'ff': 'E1: feed-forward', 'gat': 'E2: GAT', 'gat_residual': 'E2r: GAT, skip connections',
-             'gat_knowledge': 'E3: GAT, knowledge edges',
-             'gat_knowledge_residual': 'E3r: GAT, knowledge edges, skip connections (post hoc)'}
+    # Each encoder's selected setting is used by every model with that encoder (VIGNETTE's by A3, A4 and A5)
+    names = {'ff': 'A1: feed-forward', 'gat': 'VIGNETTE (also A3, A4, A5)', 'gat_residual': 'A6: skip connections',
+             'gat_knowledge': 'A2: knowledge edges',
+             'gat_knowledge_residual': 'A2r: knowledge edges, skip connections (post hoc)'}
     rows = []
     for e, g in grid.items():
         sel = g['selected']
@@ -768,11 +775,11 @@ def grid_table(grid):
         rows.append([tex(names.get(e, e)), f"{sel['lr']:g}", f"{sel['dropout']:g}", f"{sel['mask_rate']:g}",
                      f"{sel['theta_dropout']:g}", num(best['val_completion']), str(best['best_epoch']),
                      f"{adm}/{len(g['runs'])}"])
-    head = ['Encoder', 'Learning rate', 'Dropout', 'Mask rate', '$\\theta$ dropout', 'Completion', 'Best epoch',
+    head = ['Model', 'Learning rate', 'Dropout', 'Mask rate', '$\\theta$ dropout', 'Completion', 'Best epoch',
             'Admissible']
     return table(head, rows, 'lccccccc', 'Hyperparameters selected by validation document completion ($T=8$, seed 0).',
-                 'tab:grid', 'Completion: mean log-likelihood of 20\\% hidden tokens per validation patient (higher is '
-                 'better). Admissible: grid points meeting the admissibility rule.')
+                 'tab:grid', 'Completion: mean log-probability per hidden token, with 20\\% of each validation patient\'s tokens '
+                 'hidden (higher is better). Admissible: grid points meeting the admissibility rule.')
 
 
 def z_range(b):

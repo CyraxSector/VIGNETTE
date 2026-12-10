@@ -159,7 +159,7 @@ def test_topics_table_order_reference_and_suppression(written):
 
 def test_grid_table_and_negative_numbers(written):
     rows = body(written[0]['tab_grid.tex'])
-    assert rows[1] == 'E2: GAT & 0.001 & 0.1 & 0.1 & 0 & $-$6.300 & 120 & 1/2 \\\\', \
+    assert rows[1] == 'VIGNETTE (also A3, A4, A5) & 0.001 & 0.1 & 0.1 & 0 & $-$6.300 & 120 & 1/2 \\\\', \
         'completion and best epoch of the selected run, typeset with a minus sign'
 
 
@@ -276,7 +276,9 @@ def test_external_table_orders_topics_and_counts_matches():
                        '& $-$0.10 \\\\')
     assert rows[2].startswith('Falls & 30\\% & 45\\% & 60\\% & 0.60 & \\textbf{0.90}')
     assert rows[3] == 'Topics matched &  &  &  & 1/2 & 1/2 & 2/2 & 1/2 & 1/2 &  \\\\'
-    assert 'not accepted' in text and '1,500 patients' in text and 'AUROC 0.70 (0.65--0.75)' in text
+    assert 'not accepted' in text and 'AUROC 0.70 (0.65--0.75)' in text
+    assert '1,500' not in text and '40 patients' not in text, 'no patient counts that could be subtracted from the cohort'
+    assert 'with at least one shared token' in text and 'each with about half of the patients' in text
     assert 'cosine 0.80--0.90' in text
 
 
@@ -354,7 +356,9 @@ def test_prognostic_main_table():
     cell = '+0.030 (+0.020 to +0.040)'
     assert rows[8] == f'Scores and dementia topics minus scores & {cell} & {cell} & {cell} & {cell} \\\\'
     assert rows[9].startswith('Dementia topics minus general topics & $-$0.015')
-    assert rows[10].startswith('\\multicolumn{5}{@{}l}{\\textit{Information available')
+    assert rows[1] == '\\textit{Primary analysis} &  &  &  &  \\\\'
+    assert rows[10] == '\\textit{Information available at admission} &  &  &  &  \\\\'
+    assert '\\multicolumn' not in paper_results.prognostic_main_table(prognostic_value(), comp)
     assert len(rows) == 1 + 9 + 8, 'Q3 is descriptive and stays in the supplementary table'
     text = paper_results.prognostic_main_table(prognostic_value())
     assert 'Coded dementia subtype' not in text
