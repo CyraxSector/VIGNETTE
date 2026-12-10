@@ -118,7 +118,9 @@ def cohort_table(summary):
     rows += [['Dementia as principal diagnosis', count_pct(c['adrd_principal'], n)], ['\\textit{Year group}', '']]
     rows += [[tex(g.replace(' - ', '--')), count_pct(v, n)] for g, v in c['anchor_year_group'].items()]
     rows += [['\\textit{Split}', '']] + [[name, count_pct(c['split'][key], n)] for key, name in SPLIT_NAMES]
-    attrition = '; '.join(f'{tex(step)}: {k:,}' for step, k in summary['attrition'])
+    geq = '$\\geq$'
+    attrition = '; '.join(f"{tex(step).replace('an ADRD', 'a dementia').replace('>=', geq)}: {k:,}"
+                          for step, k in summary['attrition'])
     return table(['Characteristic', 'Patients with dementia'], rows, 'lr', 'Cohort characteristics.', 'tab:cohort',
                  'Index admission: the first admission with a dementia code. Patients can have codes of several '
                  f"subtypes (Supplementary Table S1). Year group: MIMIC-IV's three-year date groups; the latest "
@@ -257,7 +259,7 @@ def boot_row(comp, outcome, split):
 def outcomes_table(comp, keys, outcome, caption, label):
     name = 'C-index' if outcome == 'death_1y' else 'AUROC'
     rows = [['Age and sex only'] + [num(boot_row(comp, outcome, s).get('base')) for s, _ in SPLITS]]
-    for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'ICD-coded dementia subtype')]:
+    for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'Coded dementia subtype')]:
         cells = []
         for s, _ in SPLITS:
             m = boot_row(comp, outcome, s).get('methods', {}).get(key)
@@ -265,7 +267,7 @@ def outcomes_table(comp, keys, outcome, caption, label):
         rows.append([title] + cells)
     return table(['Representation (with age and sex)'] + [n for _, n in SPLITS], rows, 'lcc', caption, label,
                  f'{name} on held-out patients: value (gain over age and sex; 95\\% paired bootstrap interval, '
-                 f"{comp['n_boot']} resamples). Models fitted on development patients (train and validation); topic "
+                 f"{comp['n_boot']:,} resamples). Models fitted on development patients (train and validation); topic "
                  'shares enter per 10 percentage points, with the most prevalent topic as reference. -- not estimable.')
 
 
@@ -289,7 +291,7 @@ def discrimination_table(comp, keys):
                  'tab:discrimination',
                  'C-index (1-year death) or AUROC (30-day readmission, among hospital survivors; in-hospital death): '
                  'value (gain over age and sex; 95\\% paired bootstrap interval, '
-                 f"{comp['n_boot']} resamples). Models fitted on development patients; topic shares enter per 10 "
+                 f"{comp['n_boot']:,} resamples). Models fitted on development patients; topic shares enter per 10 "
                  'percentage points, against the most prevalent topic. In-hospital death is weak evidence, as diagnoses '
                  'are coded over the whole stay. -- not estimable.', landscape=True)
 
@@ -298,7 +300,7 @@ def comparison_table(comp, keys):
     primary = comp['primary']
     rows = []
     for key in [k for k in keys if k != primary] + [ICD]:
-        cells = [row_name(key) if key in ROWS else 'ICD-coded dementia subtype']
+        cells = [row_name(key) if key in ROWS else 'Coded dementia subtype']
         for outcome in ['death_1y', 'readmit_30d']:
             for s, _ in SPLITS:
                 m = boot_row(comp, outcome, s).get('methods', {}).get(key)
@@ -318,7 +320,7 @@ def comparison_table(comp, keys):
                  f'Difference in C-index (1-year death) and AUROC (30-day readmission), {name} minus the other '
                  'method, with 95\\% paired bootstrap interval. Preferred: the pre-specified rule (meets every '
                  'acceptance criterion the other meets; improves replication, discrimination or marker hypotheses; '
-                 'no new red confounding flag). n/a: the ICD subtype is not a topic model; post hoc analyses are outside the '
+                 'no new red confounding flag). n/a: the coded subtype is not a topic model; post hoc analyses are outside the '
                  'rule.')
 
 
@@ -327,7 +329,7 @@ def auprc_table(comp, keys):
     cols = [(o, s) for o, _ in outcomes for s, _ in SPLITS]
     rows = [['Event rate (random score)'] + [num(boot_row(comp, o, s).get('event_rate')) for o, s in cols],
             ['Age and sex only'] + [num(boot_row(comp, o, s).get('base_auprc')) for o, s in cols]]
-    for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'ICD-coded dementia subtype')]:
+    for key, title in [(k, row_name(k)) for k in keys] + [(ICD, 'Coded dementia subtype')]:
         cells = []
         for o, s in cols:
             b = boot_row(comp, o, s)
@@ -335,10 +337,10 @@ def auprc_table(comp, keys):
             cells.append('--' if m is None else
                          f"{num(m['auprc'])} ({signed(m['auprc'] - b['base_auprc'])}; {interval(m['auprc_gain_ci'])})")
         rows.append([title] + cells)
-    head = ['Representation (with age and sex)'] + [f'{n}: {sn.lower()}' for _, n in outcomes for _, sn in SPLITS]
+    head = ['Method (with age and sex)'] + [f'{n}: {sn.lower()}' for _, n in outcomes for _, sn in SPLITS]
     return table(head, rows, 'lcccc', 'Area under the precision--recall curve (descriptive).', 'tab:auprc',
                  'AUPRC on held-out patients: value (gain over age and sex; 95\\% paired bootstrap interval, '
-                 f"{comp['n_boot']} resamples, the same as for the AUROC). Added after the results were seen "
+                 f"{comp['n_boot']:,} resamples, the same as for the AUROC). Added after the results were seen "
                  '(Supplementary Section S1.6); not part of the comparison rule. The event rate is the '
                  'AUPRC of a random score. Readmission: hospital survivors. -- not estimable.')
 
@@ -463,8 +465,8 @@ def specificity_main_table(s, names, order, s_first=None):
                  'reference: the reference topic of the outcome models. Label: the pre-specified rule; as the model '
                  'replicated, a topic is dementia-specific if it does not recur or is modified, dementia-enriched if only '
                  'enriched, and otherwise a shared presentation phenotype. First-admission matching: comparison patients indexed '
-                 'at their first eligible admission, as originally specified. Full results in the Supplementary '
-                 'Material.', wide=bool(s_first), oup=True)
+                 'at their first eligible admission, as originally specified. Full results in Supplementary '
+                 'Tables S16--S18.', wide=bool(s_first), oup=True)
 
 
 def t8_names(step4_dir, labels):
@@ -485,7 +487,7 @@ def persistence_table(b, names, order):
     rows = []
     for key, title in groups:
         g = b[key]
-        rows.append([title, str(g['patients']), ci(g['kappa']), f"{100 * g['same_dominant_topic']:.0f}\\%"]
+        rows.append([title, f"{g['patients']:,}", ci(g['kappa']), f"{100 * g['same_dominant_topic']:.0f}\\%"]
                     + [f"{g['topic_r'][t]:.2f}" for t in order] + [g['level']])
     head = ['Patients', 'n', '$\\kappa$ (95\\% CI)', 'Same dominant topic'] + [names[t] for t in order] + ['Level']
     return table(head, rows, 'lccc' + 'c' * len(order) + 'l',
@@ -498,12 +500,12 @@ def persistence_table(b, names, order):
 
 
 def characteristics_table(c, names, order):
-    titles = {'adrd_alzheimer': 'Alzheimer disease (ICD)', 'adrd_vascular': 'Vascular dementia (ICD)',
-              'adrd_frontotemporal': 'Frontotemporal dementia (ICD)', 'adrd_lewy_body': 'Lewy body dementia (ICD)',
+    titles = {'adrd_alzheimer': "Alzheimer's disease (coded)", 'adrd_vascular': 'Vascular dementia (coded)',
+              'adrd_frontotemporal': 'Frontotemporal dementia (coded)', 'adrd_lewy_body': 'Lewy body dementia (coded)',
               'adrd_principal': 'Dementia as principal diagnosis', 'new_antipsychotic_after_24h':
               'Antipsychotic started after 24 h', 'discharge_to_care_facility': 'Discharge to a care facility',
               'length_of_stay_days': 'Length of stay (days)'}
-    rows = [[titles.get(k, tex(k)), '--' if v['n_with'] is None else str(v['n_with'])]
+    rows = [[titles.get(k, tex(k)), '--' if v['n_with'] is None else f"{v['n_with']:,}"]
             + [num(v['r'][t], 2) for t in order] for k, v in c.items()]
     return table(['Characteristic', 'Patients with'] + [names[t] for t in order], rows, 'lc' + 'c' * len(order),
                  'Dementia-related characteristics of held-out ADRD patients (descriptive).', 'tab:characteristics',
@@ -804,7 +806,7 @@ def external_table(rep, ref, names, name_cos, order, feas=None, labs=None):
         gate = 'met' if feas['gate']['feasible'] else 'not met'
         absent = [p for p, v in [('frailty', feas['share_with_token'].get('hfrs:')),
                                  ('goals-of-care', feas['share_with_token'].get('goc:'))] if v == 0]
-        cohort = ('eICU cohort: the earliest hospital stay with a dementia code per patient, aged 50 or over ("$>$ 89" '
+        cohort = ('eICU cohort: the earliest hospital stay with a dementia code per patient, aged 50 or over (``$>$ 89'' '
                   f"counted as 90), with known sex and discharge status; {feas['patients']:,} patients from "
                   f"{feas['hospitals']} hospitals, tokens from the first ICU stay. Feasibility, fixed before any eICU "
                   'data were read (at least 1,500 patients from 20 hospitals, at least 70\\% of every topic\'s '

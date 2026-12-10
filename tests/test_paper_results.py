@@ -122,7 +122,7 @@ def test_outcomes_rows(written):
     rows = body(written[0]['tab_death.tex'])
     assert rows[1] == 'Age and sex only & 0.600 & 0.600 \\\\'
     assert rows[2] == 'VIGNETTE & 0.650 (+0.050; +0.030 to +0.070) & 0.650 (+0.050; +0.030 to +0.070) \\\\'
-    assert rows[-1] == ('ICD-coded dementia subtype & 0.560 ($-$0.040; $-$0.060 to $-$0.020) & '
+    assert rows[-1] == ('Coded dementia subtype & 0.560 ($-$0.040; $-$0.060 to $-$0.020) & '
                         '0.560 ($-$0.040; $-$0.060 to $-$0.020) \\\\')
     assert body(written[0]['tab_inhospital.tex'])[2].endswith('& --  \\\\'.replace('  ', ' ')), \
         'a split without a result shows --'
@@ -135,7 +135,7 @@ def test_comparison_and_preference(written):
     assert a1[5:] == ['no', 'no \\\\']
     assert rows[1 + list(ROWS)[1:].index('LDA_notes')].split(' & ')[5] == 'yes'
     assert rows[1 + list(ROWS)[1:].index('A3')].endswith('& no & yes \\\\')
-    assert rows[-1].startswith('ICD-coded dementia subtype') and rows[-1].endswith('& n/a & n/a \\\\')
+    assert rows[-1].startswith('Coded dementia subtype') and rows[-1].endswith('& n/a & n/a \\\\')
     post_hoc = rows[1 + list(ROWS)[1:].index('A2r')]
     assert '(post hoc)' in post_hoc and post_hoc.endswith('& n/a & n/a \\\\'), 'outside the preference rule'
 
