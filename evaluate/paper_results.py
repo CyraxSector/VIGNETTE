@@ -206,7 +206,7 @@ def cluster_baselines_table(baselines):
                  '$K$ chosen by the minimum bootstrap Jaccard on validation patients (resamples of training '
                  'patients); accepted if every cluster reaches 0.6 and the median 0.75. Prediction strength of clusters '
                  'refitted on the held-out set alone; accepted from 0.6. $^{\\times}$ not accepted. The inputs differ '
-                 'from that of VIGNETTE (see Methods).')
+                 'from that of VIGNETTE (Supplementary Section S1.4).')
 
 
 def interval(lo_hi, d=3):
