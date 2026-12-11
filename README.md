@@ -2,17 +2,11 @@
 
 **VarIational Graph-and-Note Embeddings for subTyping dEmentia**
 
-VIGNETTE is a neural topic model that describes each hospital admission of a person with Alzheimer's disease and
-related dementias (ADRD) as a mixture of presentation phenotypes (topics). A graph-attention encoder over all of an
-admission's features, structured data and concepts from clinical notes, infers the topic proportions, and the
-product-of-experts decoder of ProdLDA reconstructs the features. The encoder follows the variationally regularized
-graph neural network (VGNN) of Zhu & Razavian, [Variationally Regularized Graph-based Representation Learning for
-Electronic Health Records](https://arxiv.org/abs/1912.03761) (original code:
-[NYUMedML/GNN_for_EHR](https://github.com/NYUMedML/GNN_for_EHR)).
-
-This repository holds the code for the paper *VIGNETTE: a graph-attention topic model to identify hospital
-presentation phenotypes in dementia using structured data and clinical notes*: cohort construction, feature
-extraction, model training and every evaluation reported in it. No data, derived files or trained models are included.
+VIGNETTE extends the variationally regularized graph neural network (VGNN) of Zhu & Razavian, 
+[Variationally Regularized Graph-based Representation Learning for Electronic Health Records](https://arxiv.org/abs/1912.03761) 
+(original code: [NYUMedML/GNN_for_EHR](https://github.com/NYUMedML/GNN_for_EHR)) for 
+unsupervised subphenotyping of hospitalized patients with Alzheimer's disease and related dementias (ADRD), using 
+structured EHR data and clinical notes from MIMIC-IV.
 
 ## What the code does
 
