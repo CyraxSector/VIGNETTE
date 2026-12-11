@@ -610,7 +610,7 @@ def prognostic_main_table(pv, comp=None):
                  'set and below 0 on none. Dementia topics: VIGNETTE; general topics: the same configuration refitted '
                  'on matched patients without dementia; scores: Charlson (without dementia), Elixhauser and the '
                  'Hospital Frailty Risk Score (without dementia categories); coded dementia subtype: indicators of the '
-                 'ICD-coded subtype in place of topics (primary analysis only). At admission: diagnosis tokens removed '
+                 'subtype groups (Supplementary Section S1.4) in place of topics (primary analysis only). At admission: diagnosis tokens removed '
                  'without refitting, and scores from admissions in the prior two years. Conclusions by the '
                  f"pre-specified rule. {' '.join(verdicts)}", wide=True, oup=True)
 

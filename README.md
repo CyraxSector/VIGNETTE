@@ -2,105 +2,170 @@
 
 **VarIational Graph-and-Note Embeddings for subTyping dEmentia**
 
-VIGNETTE extends the variationally regularized graph neural network (VGNN) of Zhu & Razavian, [Variationally Regularized Graph-based Representation Learning for Electronic Health Records](https://arxiv.org/abs/1912.03761) (original code: [NYUMedML/GNN_for_EHR](https://github.com/NYUMedML/GNN_for_EHR)) for unsupervised subphenotyping of hospitalized patients with Alzheimer's disease and related dementias (ADRD), using structured EHR data and clinical notes from MIMIC-IV.
+VIGNETTE is a neural topic model that describes each hospital admission of a person with Alzheimer's disease and
+related dementias (ADRD) as a mixture of presentation phenotypes (topics). A graph-attention encoder over all of an
+admission's features, structured data and concepts from clinical notes, infers the topic proportions, and the
+product-of-experts decoder of ProdLDA reconstructs the features. The encoder follows the variationally regularized
+graph neural network (VGNN) of Zhu & Razavian, [Variationally Regularized Graph-based Representation Learning for
+Electronic Health Records](https://arxiv.org/abs/1912.03761) (original code:
+[NYUMedML/GNN_for_EHR](https://github.com/NYUMedML/GNN_for_EHR)).
 
-## Aims
+This repository holds the code for the paper *VIGNETTE: a graph-attention topic model to identify hospital
+presentation phenotypes in dementia using structured data and clinical notes*: cohort construction, feature
+extraction, model training and every evaluation reported in it. No data, derived files or trained models are included.
 
-- Describe how hospitalized patients with ADRD present, as a mixture of clinically interpretable topics (presentation phenotypes) learned without labels from each patient's index admission.
-- Combine diagnoses, abnormal laboratory results and drug orders from the first 24 hours with clinical concepts from the admission sections of discharge and radiology notes.
-- Test reproducibility: stability across training seeds, and replication in held-out patients and in later patients (by `anchor_year_group`).
-- Compare with ablations of the model and with LDA, latent class analysis and Gaussian-mixture baselines, and check recovery of hypothesized subgroups (cardiometabolic/vascular, neuropsychiatric, advanced/frailty, acute delirium, mild/incidental).
-- Test prognostic value for 1-year death and 30-day readmission beyond comorbidity and frailty scores, specificity to dementia against matched inpatients without dementia, and replication in another database (eICU-CRD).
+## What the code does
 
-Model: a graph attention network over all of an admission's tokens (the complete graph, as in VGNN) encodes them into topic proportions, and the product-of-experts decoder of ProdLDA reconstructs them. Ablations change one component each: a feed-forward encoder, knowledge-based edges, skip connections, structured data or notes only, and a mixture-of-Gaussians prior. Discrete clusters of the topic proportions are a secondary analysis.
+- **Features** of each patient's index admission: diagnoses as Phecodes, Hospital Frailty Risk Score categories,
+  goals-of-care codes and delirium; abnormal laboratory results and drug orders from the first 24 hours; and UMLS
+  concepts from the admission sections of discharge and radiology notes.
+- **Model** (`topic_model.py`, `train_topics.py`): graph-attention encoder, logistic-normal prior and ProdLDA decoder.
+  Ablations change one component each: a feed-forward encoder (A1), attention along terminology edges (A2),
+  structured data only (A3), notes only (A4), a mixture-of-Gaussians prior as in VaDE (A5) and skip connections (A6).
+- **Evaluation**, with criteria fixed before any neural model was trained:
+  - reproducibility: stability across training seeds, and replication by refitting on held-out and on later patients;
+    comparison with the ablations, LDA, latent class analysis and a Gaussian mixture on principal components;
+  - external replication of the structured-data model in eICU-CRD;
+  - prognostic value for 1-year death and 30-day readmission beyond comorbidity and frailty scores;
+  - dementia specificity against matched inpatients without dementia, and persistence across admissions.
 
 ## Setup
 
-Tested with Python 3.10.
+Two Python environments (tested with Python 3.10; 3.11 on the GPU cluster):
 
 ```
-pip install -r requirements.txt
+pip install -r requirements.txt                                   # everything except note-concept extraction
+python -m venv ~/.venvs/vignette-nlp
+~/.venvs/vignette-nlp/bin/pip install -r requirements-nlp.txt     # medspaCy and QuickUMLS (needs numpy < 2)
 ```
 
 On macOS, keep `scipy<1.15` (1.15.x fails to load `scipy.sparse` on some systems; `requirements.txt` pins 1.14.1).
-
-The device is chosen automatically: CUDA, then Apple MPS, then CPU. Override with the `VIGNETTE_DEVICE` environment variable, e.g. `VIGNETTE_DEVICE=cpu`.
+The device is chosen automatically (CUDA, then Apple MPS, then CPU); override with `VIGNETTE_DEVICE`, e.g.
+`VIGNETTE_DEVICE=cpu`.
 
 ## Data
 
-VIGNETTE uses two credentialed PhysioNet datasets:
+Credentialed PhysioNet datasets (PhysioNet credentialing and the data use agreements are required):
 
-- [MIMIC-IV 2.2](https://physionet.org/content/mimiciv/2.2/) (`hosp` module)
-- [MIMIC-IV-Note 2.2](https://physionet.org/content/mimic-iv-note/2.2/) (`discharge` and `radiology`)
+- [MIMIC-IV 2.2](https://physionet.org/content/mimiciv/2.2/) (`hosp` module) and
+  [MIMIC-IV-Note 2.2](https://physionet.org/content/mimic-iv-note/2.2/) (`discharge`, `radiology`). Version 2.2 of
+  both is used so that structured data and notes cover the same admissions.
+- [eICU Collaborative Research Database 2.0](https://physionet.org/content/eicu-crd/2.0/), for external replication.
 
-Version 2.2 of both is used so that structured data and notes cover the same admissions. Access requires PhysioNet credentialing and signing the data use agreements. **Process the data locally only:** do not send row-level data or note text to external services, including online LLM tools, and never commit data or derived files to this repository.
+**Process the data locally only.** Do not send row-level data or note text to external services, including online
+LLM tools, and never commit data or derived files to this repository.
 
-Code maps (public, but download them yourself):
+Code maps (public; download them yourself):
 
-- [Phecode map v1.2 (ICD-9 and ICD-10-CM)](https://phewascatalog.org/phecodes) (Wu et al., 2019) for diagnoses.
-- Hospital Frailty Risk Score codes, Table A2 of the appendix to Gilbert et al., *Lancet* 2018, saved as `hfrs_gilbert2018_tableA2.csv` (columns `icd10_category`, `description`, `points`).
-- [CMS](https://www.cms.gov/medicare/coding-billing/icd-10-codes) 2018 ICD-10-CM General Equivalence Mappings (`2018_I9gem.txt`, `2018_I10gem.txt`) to bring ICD-9 codes onto the HFRS and goals-of-care lists.
-- [RxNorm Full release](https://www.nlm.nih.gov/research/umls/rxnorm/docs/rxnormfiles.html) (requires a UMLS licence; we use the 2026-10-05 release) for drug ingredients.
-- [UMLS Metathesaurus](https://www.nlm.nih.gov/research/umls/licensedcontent/umlsknowledgesources.html) (`MRCONSO.RRF`, `MRSTY.RRF`; requires a UMLS licence) for note concepts.
+- [Phecode map v1.2](https://phewascatalog.org/phecodes) (ICD-9 and ICD-10-CM) and the Phecode definitions
+  (`phecode_definitions1.2.csv`).
+- Hospital Frailty Risk Score categories, Table A2 of the appendix to Gilbert et al., *Lancet* 2018, saved as
+  `hfrs_gilbert2018_tableA2.csv` (columns `icd10_category`, `description`, `points`).
+- [CMS](https://www.cms.gov/medicare/coding-billing/icd-10-codes) 2018 General Equivalence Mappings
+  (`2018_I9gem.txt`, `2018_I10gem.txt`).
+- [RxNorm Full release](https://www.nlm.nih.gov/research/umls/rxnorm/docs/rxnormfiles.html) and the
+  [UMLS Metathesaurus](https://www.nlm.nih.gov/research/umls/licensedcontent/umlsknowledgesources.html) (both need a
+  free UMLS licence). Note concepts use `MRCONSO.RRF` and `MRSTY.RRF`; the terminology edges of A2 use the full
+  2026AB release (`MRCONSO`, `MRREL`, `MRCUI`, `MRMAP`).
 
 Expected layout (the defaults; every path can be changed on the command line):
 
 ```
-~/data/mimic/
-├── mimic-iv/2.2/hosp/*.csv.gz
-├── mimic-iv-note/2.2/note/*.csv.gz
-├── maps/
-│   ├── Phecode_map_v1_2_icd9_icd10cm.csv
-│   ├── hfrs_gilbert2018_tableA2.csv
-│   ├── gems/2018_I9gem.txt, 2018_I10gem.txt
-│   ├── rxnorm/rrf/RXNCONSO.RRF, RXNREL.RRF, RXNSAT.RRF
-│   ├── rxnorm_ndc_ingredients.csv   # output of rxnorm_ndc_map.py
-│   ├── umls/MRCONSO.RRF, MRSTY.RRF
-│   ├── umls_subset/                 # note_concepts.py subset
-│   └── quickumls/                   # note_concepts.py index
-└── derived/vignette/                # outputs of build_cohort.py
+~/data/
+├── mimic/
+│   ├── mimic-iv/2.2/hosp/*.csv.gz
+│   ├── mimic-iv-note/2.2/note/*.csv.gz
+│   ├── maps/
+│   │   ├── Phecode_map_v1_2_icd9_icd10cm.csv, phecode_definitions1.2.csv
+│   │   ├── hfrs_gilbert2018_tableA2.csv
+│   │   ├── gems/2018_I9gem.txt, 2018_I10gem.txt
+│   │   ├── rxnorm/rrf/RXNCONSO.RRF, RXNREL.RRF, RXNSAT.RRF
+│   │   ├── rxnorm_ndc_ingredients.csv     # rxnorm_ndc_map.py
+│   │   ├── umls/MRCONSO.RRF, MRSTY.RRF
+│   │   ├── umls_full/                     # 2026AB: MRCONSO, MRREL, MRCUI, MRMAP
+│   │   ├── umls_subset/, quickumls/       # note_concepts.py subset, index
+│   └── derived/                           # all outputs
+└── eicu-collaborative-research-database-2.0/*.csv.gz
 ```
 
-## Building the cohort
+## Pipeline
 
-```
-cd cohort
-python rxnorm_ndc_map.py      # once per RxNorm release
-python build_cohort.py --out_dir ~/data/mimic/derived/vignette
-```
-
-Default cohort definition:
-
-- Index admission: each patient's first admission with a dementia-specific ADRD diagnosis (see `adrd_codes.py`; delirium and MCI are not included).
-- Age 50 or older at the index admission.
-- No recorded date of death before the index admission.
-- The index admission has a discharge note (`--allow_missing_note` to drop this).
-- Splits: patients in `anchor_year_group` 2017–2019 form a held-out temporal test set (`--temporal_test_groups`); the rest are split into train/validation/test (80/10/10) by a hash of `seed:subject_id`, so a patient keeps their split when the cohort definition changes.
-- Label: in-hospital death (`--label death_1y` or `readmit_30d` for alternatives). `readmit_30d` is false for in-hospital deaths.
-
-Features (codes seen in fewer than 10 training patients, `--min_count`, or in more than 95%, `--max_prevalence`, are dropped):
-
-- **Diagnoses** (`--dx_vocab phecode`, default): ICD-9 and ICD-10 codes mapped to integer Phecodes. Leaf Phecodes are rolled up because they split some concepts differently across ICD versions, and ICD-10-only Phecodes (≥ 1000) are dropped. Codes without a Phecode are mapped to ICD-10 (ICD-9 through the GEMs) and kept if they are on the HFRS list (`hfrs:<category>`, dementia categories excluded, falls W00–W19 merged into `hfrs:falls`) or are do-not-resuscitate (`goc:dnr`) or palliative care (`goc:palliative`) codes. Delirium, which shares Phecode 290 with dementia, gets its own `dx:delirium` token (`adrd_codes.DELIRIUM`). `--dx_vocab icd` uses raw ICD codes instead.
-- **Labs**: first-24-hour results binned by training-set z-score, excluding sample-quality indices and toxicology screens (`--no_labs`). `--lab_tokens abnormal` keeps only results flagged outside the laboratory reference range (`labevents.flag`), so that a token records an abnormal value rather than that a test was ordered.
-- **Medications**: prescriptions mapped to RxNorm ingredients through their NDC; combination products give one token per ingredient. Rows without a mapped NDC take the most common ingredients of the same drug name, and base solutions are dropped. All insulin types become one `rx:insulin` token (`--rx_vocab name` for raw drug names, `--no_meds`). `--rx_hours 24` keeps only orders started before admission + 24 h, so that treatment given late in the stay does not leak the outcome.
-- **Note concepts** (`--note_concepts`): UMLS concepts from admission-time note sections, see below.
-
-For subphenotyping we use `--lab_tokens abnormal --rx_hours 24`.
-
-### Note concepts
-
-`cohort/note_concepts.py` extracts UMLS concepts (disorders, findings, signs and symptoms, injuries, behaviour, daily activities) from admission-time sections: the discharge note's chief complaint, history of present illness and past medical history, and radiology indications and impressions from the first 24 hours. Physical exam (often not stated whether admission or discharge) and social history (almost always de-identified) are left out. Concepts are matched with QuickUMLS and kept only when ConText marks them as affirmed and about the patient (not negated, hypothetical, uncertain or about family).
-
-## Checking the outputs
+### 1. Cohort and features (`cohort/`)
 
 ```
 cd cohort
-python verify_cohort.py
-python verify_features.py
-python era_audit.py
+python rxnorm_ndc_map.py                                            # once per RxNorm release
+python build_cohort.py --lab_tokens abnormal --rx_hours 24 --out_dir ~/data/mimic/derived/vignette_abnlab_rx24
 ```
 
-The two verification scripts re-derive the cohort, outcomes, splits and every feature token independently with pandas and compare them with the build outputs; they exit with status 1 on any failure. They restate the cohort rules on purpose, so update them whenever a rule in `build_cohort.py` changes. All three take the same `--mimic_dir` and `--out_dir` as `build_cohort.py`.
+- **Cohort:** each patient's first admission with a dementia code (`adrd_codes.py`; delirium and mild cognitive
+  impairment are not used), aged 50 or over, with no recorded death before it and a discharge note. Patients in the
+  2017–2019 `anchor_year_group` form the temporal test set; the others are split 80/10/10 into training, validation
+  and test by a hash of their identifier.
+- **Features:** see the docstrings of `build_cohort.py` and the paper's Supplementary Methods. Tokens in fewer than 10
+  or more than 95% of training patients are dropped, and tokens with identical training patients are merged.
+
+**Note concepts** (NLP environment), then the build with notes:
+
+```
+NLP=~/.venvs/vignette-nlp/bin/python
+$NLP note_concepts.py subset                                        # UMLS subset: semantic types and sources
+$NLP note_concepts.py index                                         # QuickUMLS index
+$NLP note_concepts.py extract --out_dir ~/data/mimic/derived/vignette_abnlab_rx24
+python build_cohort.py --lab_tokens abnormal --rx_hours 24 \
+    --note_concepts ~/data/mimic/derived/vignette_abnlab_rx24/note_concepts.parquet \
+    --out_dir ~/data/mimic/derived/vignette_abnlab_rx24_notes
+```
+
+Concepts are matched with QuickUMLS in medspaCy and kept only if ConText marks them as affirmed and about the patient.
+
+**Other builds:**
+
+- `knowledge_edges.py`: terminology edges between vocabulary tokens for A2 (`knowledge.npy`, counts in
+  `knowledge.json`).
+- `build_frozen.py`: the matched comparison cohort without dementia (`--index_rule status`, the primary rule, or
+  `first`) and the patients' later admissions, tokenised with the frozen ADRD vocabulary.
+- `eicu_cohort.py`: the eICU-CRD cohort, its tokens on the vocabulary shared with MIMIC-IV, and the feasibility
+  counts. It needs `lab_reference.csv`, the MIMIC-IV units and reference ranges per laboratory item written by
+  `eicu_cohort.lab_reference()`.
+
+**Checks:** `verify_cohort.py`, `verify_features.py` and `verify_notes.py` re-derive the cohort, every token and a
+sample of note concepts independently and exit with status 1 on any mismatch; `era_audit.py` and `note_audit.py` write
+aggregate audits. The verification scripts restate the cohort rules on purpose: update them whenever a rule changes.
+
+### 2. Training (`train_topics.py`, `hpc/`)
+
+```
+python train_topics.py --grid --out_dir runs/grid/P                 # 16-setting grid at T = 8, seed 0
+python train_topics.py --t 4 --seed 0 --out_dir runs/P/T4/seed0     # one run
+```
+
+The paper's runs were trained on a Slurm GPU cluster from a bundle of the input builds:
+
+```
+python hpc/export_bundle.py                                         # builds, vocabularies and checksums
+python hpc/make_manifest.py grid --out grid.json                    # phases: grid, main, rederive, comparison
+sbatch --array=0-<N-1> hpc/run_array.sbatch grid.json
+```
+
+`make_manifest.py main --runs_dir <runs>` reads each encoder's grid selection and gives every configuration
+(VIGNETTE as `P`, A1–A6, and the post hoc A2r) at each T in {4, 6, 8, 10, 12, 15, 20} with seeds 0–5; `rederive`
+gives the refits on test and temporal-test patients at the chosen T (`--chosen P=4,...`); `comparison` gives the
+refits on comparison patients. Finished runs (with `run.json`) are skipped, so an array can be resubmitted.
+
+### 3. Evaluation (`evaluate/`)
+
+| Script | What it does |
+|---|---|
+| `topic_harness.py` | Topic models (`--model runs` for neural runs, `--model lda`): choice of T, stability, replication, coherence and subgroup recovery, confounding checks, outcome models |
+| `compare_methods.py` | Paired bootstrap of discrimination between methods, and the preference rule |
+| `harness.py`, `baselines.py`, `theta_clr.py` | Clustering: latent class analysis and the Gaussian mixture on principal components; the secondary cluster analysis on the centred log-ratio of θ and its sensitivity analyses |
+| `prognostic_value.py` | Prognostic value beyond the Charlson, Elixhauser and frailty scores (`cohort/comorbidity_codes.py`), and dementia against general topics, with the admission-time analysis |
+| `specificity.py` | Dementia specificity (recurrence, enrichment, prognosis) and persistence across admissions |
+| `eicu_replication.py` | External replication: reference model on the shared vocabulary, refit in eICU-CRD, refit in MIMIC-IV ICU patients, in-hospital death |
+| `paper_results.py` | The tables of the paper and its supplement, and the topic and calibration figures, from the aggregate reports |
+
+Reports contain aggregates only; counts below 10 are shown as `<10`.
 
 ## Tests
 
@@ -109,39 +174,22 @@ python -m pytest
 ~/.venvs/vignette-nlp/bin/python -m pytest tests/test_note_concepts.py   # note concepts, NLP environment
 ```
 
-Unit tests cover the cohort rules (ADRD and delirium codes, splits, vocabulary selection, note sections, the RxNorm walk) and the evaluation metrics. An end-to-end test builds a cohort from a small synthetic MIMIC-shaped dataset and runs both verification scripts on it. All test data are invented, no MIMIC data is needed or used.
+The tests cover the cohort and feature rules, the comorbidity code lists, the model (including recovery of planted
+topics), training, the knowledge edges, every evaluation, the eICU cohort and the paper tables. An end-to-end test
+builds a cohort from a small synthetic MIMIC-shaped dataset and runs the verification scripts on it. All test data are
+invented; no MIMIC or eICU data are needed.
 
-## Training the VGNN baseline
+## The original VGNN
+
+`train.py`, `model.py` and `dataloader.py` keep the supervised VGNN of the original code as a reference, with fixes:
+the KL term covers only observed nodes, gradient clipping runs after `backward()`, multi-head attention works,
+`--mask_rate` is configurable and Apple MPS is supported.
 
 ```
 python train.py --data_path ~/data/mimic/derived/vignette/ --result_path results --embedding_size 256
 ```
 
-`--data_path` must end with `/`. Useful options: `--num_of_layers`, `--num_of_heads`, `--lbd` (weight of the KL term), `--mask_rate` (fraction of codes dropped per patient during training, default 0.1), `--reg False` to disable variational regularization. Checkpoints and `train.log` are written under `--result_path`.
-
-Changes from the original NYU code:
-
-- The KL term covers only the patient's observed nodes and is 0 for patients with no codes.
-- Gradient clipping runs after `backward()`; evaluation runs under `no_grad`.
-- `--lbd` is parsed as a float.
-- Multi-head attention (`--num_of_heads > 1`) no longer crashes.
-- `--mask_rate` is configurable (the paper uses 0.1; the original code used 0.05).
-- Apple MPS support.
-
 ## License
 
 GPL-3.0, inherited from [NYUMedML/GNN_for_EHR](https://github.com/NYUMedML/GNN_for_EHR). See `LICENSE`.
 
-## Acknowledgements
-
-If you use this code, please also cite the original VGNN paper:
-
-```
-@inproceedings{zhu2021variationally,
-  title     = {Variationally Regularized Graph-based Representation Learning for Electronic Health Records},
-  author    = {Zhu, Weicheng and Razavian, Narges},
-  booktitle = {Proceedings of the Conference on Health, Inference, and Learning},
-  pages     = {1--13},
-  year      = {2021}
-}
-```
