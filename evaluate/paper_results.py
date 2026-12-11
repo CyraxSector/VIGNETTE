@@ -152,9 +152,10 @@ def t_selection_table(reports):
         rows.append([row_name(key)] + cells + [num(stab[best] - 0.02)])
     return table(['Model'] + [f'$T={t}$' for t in T_RANGE] + ['Cut-off'], rows, 'l' + 'c' * (len(T_RANGE) + 1),
                  'Choice of the number of topics $T$: topic stability, the matched cosine of seeds 1--5 (bootstrap '
-                 'refits for LDA) against the reference fit on validation patients, as mean (SD) over the $T$ topics.',
+                 'refits for LDA) against the reference fit, as mean (SD) over the $T$ topics.',
                  'tab:tselect',
-                 '-- inadmissible (a topic with mean share below 1\\% or two topics with cosine above 0.8). '
+                 '-- inadmissible (a topic with mean share below 1\\% in validation patients or two topics with '
+                 'cosine above 0.8). '
                  '$\\dagger$ most stable admissible $T$. Cut-off: its mean minus 0.02. Bold: chosen $T$, the smallest '
                  'admissible $T$ with mean at or above the cut-off. The SD describes how stability varies between '
                  'topics, not the uncertainty of the mean.')
